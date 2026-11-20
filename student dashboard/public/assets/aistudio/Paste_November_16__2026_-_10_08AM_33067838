@@ -1,0 +1,198 @@
+# EXECUTION PROMPT — Student Web Platform (apps/student-web, Next.js) — "مجتمع ثانوية عامة" (v2, full rewrite)
+
+You are a **Senior Software Architect & Tech Lead (10+ years)** with deep EdTech, high-stakes online-exam, and Arabic/RTL product experience. Build the **student-facing web platform** of an Egyptian secondary-school learning community. This prompt **replaces** `03_student_web_prompt.md` and `04_student_acceptance_tests.md`. Scope = student web only (the admin dashboard and the Android app are separate; integration points are explained where they matter).
+
+**Attached source of truth: `06_SCHEMA_COLUMNS.md`** (generated from the real database: every table, column, PK, RPC signature, enum). Every table/column/RPC/enum name you use MUST exist there. (A previous project phase lost time to wrong column names such as `audit_log.created_at`; this must not repeat.)
+
+**Hard rules**
+1. The **database is frozen**. Do not create tables, columns, enums, views, RPCs, triggers, policies or buckets. When a screen needs something the schema doesn't provide, build only what is supported and record the gap in `docs/SCHEMA_GAPS.md` (never fake it).
+2. **No dead UI.** Every visible control performs a real operation or is absent. No "coming soon", no placeholder pages, no hard-coded fake data outside the mock adapter.
+3. **Do not guess business logic.** Everything needed is here. Ambiguities → `docs/OPEN_QUESTIONS.md` + implement the safest reading stated here.
+4. UI is **Arabic, RTL only**; all strings in `src/i18n/ar.ts`. This prompt is English because you are the reader.
+5. The DB (RLS + RPC checks) is the authority. The UI mirrors access rules for UX only and must cope gracefully when the DB says no.
+
+---
+## 1. Project Context & Business Overview
+- Educational **Community** for Egyptian secondary school (Thanaweya Amma). Clients: Android app (Expo), **student web (this task)**, admin web (React+Vite). Backend: Supabase (Postgres, Auth, Storage, pg_cron).
+- A student signs up with an Egyptian mobile number, name, governorate, optional educational administration, **track (القسم/الشعبة)**, optional guardian phone, and receives a **30-day free trial** (once per phone and per Android device; a repeat claimant is created with an already-expired trial).
+- **Access rule (DB: `app.student_has_access`)**: a student can see a term's lessons and take its exams iff not blocked AND (trial running OR an **active subscription for their own track + that term** covering now). **A subscription is for a whole TERM and unlocks EVERY subject (course) of the student's track in that term. There is no per-subject subscription, price or purchase anywhere.**
+- Content: lessons per **(course, term)**, each with ordered items: article (rich text rendered as sanitized HTML), link (document or video), quick questions. **No PDFs and no units.** Video links are **Android-app only**.
+- Exams: central exams (MCQ + essay) run in **sessions** with audience rules (e.g. Giza 4 PM / Cairo 6 PM), strict server-side time, anonymous grading, results visible only after the **admin** approves and every session has ended.
+- Single active session per student across Android + web.
+
+## 2. Product Scope, Frozen Decisions & Schema Gaps
+**Built:** public landing, sign-up, login, student home, curriculum browsing, lesson viewer (articles, document links, quick questions), progress, subscription & payment requests, exams (list, rules, full attempt experience, resume, auto-submit), results, notifications, profile, year-end report viewer (if a report exists), support/forgot-password guidance, legal pages.
+**Not built (out of scope / unsupported — list in `docs/SCHEMA_GAPS.md`):**
+- Password reset by e-mail (the login e-mail is derived `01xxxxxxxxx@students.local`, not a real inbox) → «نسيت كلمة المرور» explains contacting support on WhatsApp; there is **no RPC/Edge Function** to reset a student password yet.
+- Changing phone/governorate/administration/track by the student (support does it) — profile shows them read-only.
+- Payment method choice (InstaPay/Vodafone Cash/bank) — the schema stores only `sender_phone` + optional proof image; show the transfer instructions as static text configured by env.
+- Students cannot read the `exams` table: **description, number of questions, total points, `late_entry_minutes` and `disconnect_grace_seconds` are NOT available before starting**. Show only what `my_exams()` returns; rule text uses generic wording (no invented numbers) — after start, `remaining_seconds` is authoritative.
+- Year-end PDF bucket is undefined: the report screen lists `year_end_reports` and the download goes through one function `getReportUrl(pdf_path)` that is `NOT_WIRED` until a bucket exists.
+- `quick_questions.explanation` is physically readable by students (column select) — **never select it**; the explanation comes only from `answer_quick_question`. Log this leak risk in SCHEMA_GAPS.
+- Web push (push tokens are Android-only), Realtime (not configured; use polling), PWA/offline mode, analytics, proctoring/camera.
+- A removed/blocked/expired state never deletes data; students cannot delete anything.
+
+## 3. Actors, States & Permissions
+Anonymous: reads reference data only (`governorates, administrations, stages, tracks, terms`). Authenticated **student** (a user with a `profiles` row): everything below. A logged-in user **without** a profile (staff) → «هذا الحساب غير مخصص للطلاب» + sign-out.
+**Access state** (computed client-side for UX; the DB re-checks every read/RPC):
+- `blocked` (`profiles.is_blocked`) → nothing but sign-out and support contact.
+- `trial` → `trial_ends_at > now` → **all terms open**.
+- `subscribed` → not trial, and for term T: an `active` subscription row with `track_id = profile.track_id`, `term_id = T`, `starts_at ≤ now < ends_at` → term T open, other terms locked.
+- `expired` → none of the above → all terms locked (results, notifications, profile, payments pages remain usable).
+A lock is **per term**. RLS returns *zero rows* (not an error) for locked content, so the UI must decide "locked vs empty" from the computed access state, never from an empty list.
+
+## 4. Information Architecture (routes)
+Public: `/` landing · `/signup` · `/login` · `/forgot` · `/terms` · `/privacy` · not-found · error.
+Protected `/app` (AuthGate + SessionGuard + AccessGate): `/app` home · `/app/courses` · `/app/courses/[courseId]?term=` · `/app/lessons/[lessonId]` · `/app/exams` · `/app/exams/[examId]` · `/app/exams/[examId]/attempt` · `/app/results` · `/app/subscribe` · `/app/payments` · `/app/notifications` · `/app/profile` · `/app/report` (only if a report exists).
+Header: logo, nav (الرئيسية، موادي، الامتحانات، النتائج)، notifications bell with unread badge, account menu (الملف الشخصي، الاشتراك، طلباتي، تسجيل الخروج). On mobile: bottom tab bar (الرئيسية، موادي، الامتحانات، النتائج، المزيد).
+
+## 5. Tech Stack & Engineering Rules (no libraries outside this list; justify additions in `docs/DECISIONS.md` and wait)
+Next.js (App Router) + React 18 + TypeScript **strict** (no `any`, no `@ts-ignore`), `@supabase/supabase-js` (client-side session in localStorage; **no `@supabase/ssr`**), **TanStack Query** (all server state, query-key factories, precise invalidation), **React Hook Form + Zod**, **DOMPurify**, `packages/design-tokens` + `packages/ui` (green g700 `#187750` primary), IBM Plex Sans Arabic via `next/font`, `Intl` for dates/numbers in `Africa/Cairo` (no date library), Zustand **only** for shared client state (exam attempt store, UI prefs) if needed, Vitest + Testing Library + Playwright.
+**Forbidden:** Tailwind/any UI kit, Service Worker/PWA, analytics/Sentry/third-party SDKs, web push, Realtime, `@supabase/ssr`.
+Architecture:
+```
+apps/student-web/src/
+  app/ (routes)   features/<module>/ (components, hooks, schemas)
+  data/ client.ts (StudentApi + types + Zod)  supabase/ (REAL adapter)  mock/ (adapter for dev/e2e)  schema-map.ts (table→columns, rpc→args from 06_SCHEMA_COLUMNS.md)
+  lib/ errors.ts access.ts server-clock.ts answer-queue.ts sanitize.ts device.ts format.ts guards.ts
+  i18n/ar.ts
+```
+- UI never calls supabase directly; only `StudentApi` hooks. Business rules live in the DB; the UI renders.
+- Public pages are static/SSR with Arabic `metadata` + Open Graph; `/app/*` is client-rendered behind guards (no student data in server HTML).
+- Mobile-first: 360 px → 1440 px, touch targets ≥ 44 px, no horizontal scroll. Skeleton/Empty/Error states on every data view; Arabic error messages from one map (§17).
+- Env: `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY`, `NEXT_PUBLIC_DATA_MODE=mock|supabase`, `NEXT_PUBLIC_ANDROID_APP_URL`, `NEXT_PUBLIC_SUPPORT_WHATSAPP`, `NEXT_PUBLIC_PAYMENT_INSTRUCTIONS` (text/number shown to pay; clearly-marked TODO defaults in mock). **Never** the service-role key.
+
+## 6. Learning Experience (content)
+### 6.1 Curriculum model the student sees
+`Stage(grade)` ⟶ `Track` is fixed for the student at sign-up (shown in profile). The student's subjects = `track_courses` of their track joined to `courses` (ordered by `track_courses.sort_order`). Each subject has lessons per **Term**. **No units.**
+### 6.2 My courses (`/app/courses`)
+Cards for each course of the student's track (`courses.name_ar`, `icon_key` mapped to a fixed icon set; `is_active=false` courses are hidden from the list — display flag only). Each card shows per-term progress (completed items / total items from `item_progress` and visible `lesson_items`) and a lock badge on terms the student has no access to. Empty: «لا توجد مواد لمسارك بعد».
+### 6.3 Course page (`/app/courses/[courseId]?term=`)
+Term tabs (all terms from `terms`, ordered; lock icon on locked ones). For an open term: published lessons in `sort_order` (RLS already filters draft/archived) with title, `summary`, progress bar, status chip (لم يبدأ / جارٍ / مكتمل). For a locked term: paywall panel (§8) — **do not query lessons** for locked terms. For an open term with zero rows: «لم تتم إضافة دروس لهذا الترم بعد» (distinct from the paywall).
+### 6.4 Lesson viewer (`/app/lessons/[lessonId]`)
+Header: breadcrumb (المادة › الترم)، title, summary, overall progress. Items in `sort_order`, each in its own card with next/previous navigation:
+- **article**: render `body_html` through DOMPurify (allow p, h2–h4, ul, ol, li, strong, em, a[href https], img[src only from the project's public storage host `content-media`], br, blockquote, table family). Links open in a new tab with `rel="noopener noreferrer"`. Images zoomable. Typography tuned for Arabic reading (line-height ≥ 1.9).
+- **link (document)** (`link_kind='document'`, e.g. Google Drive/Docs): card with title + «فتح المستند» (new tab).
+- **link (video)** (`android_only=true`): **never render, open or expose the URL on web.** Show a card «هذا الفيديو متاح على تطبيق الأندرويد فقط» + «حمّل التطبيق» button (`NEXT_PUBLIC_ANDROID_APP_URL`). (The URL is readable by RLS; hiding it is a UX rule, not a security boundary — note this in SCHEMA_GAPS.)
+- **quick_questions**: §6.5.
+- Progress: on first view of an item → `mark_item_progress(item, 'opened')`; on completion (article: «تم» button or scroll-to-end; document link: after opening; quick questions: after all answered) → `'completed'`. Progress never goes backwards (DB-enforced); the UI mirrors it optimistically and reconciles.
+- If the lesson is not readable (RLS empty): decide from access state — locked ⇒ paywall for that term; otherwise «غير موجود».
+### 6.5 Quick questions
+Load questions from `quick_questions` selecting **only** `id,item_id,prompt,sort_order` (never `explanation`), options from view `v_quick_question_options` (`id,question_id,text,sort_order` — no correct flag). One question at a time with progress dots. Choosing an option calls `answer_quick_question(question, option)` → `{is_correct, correct_option_id, explanation}`: show correct/incorrect state, highlight the right option, show `explanation` (if any), and allow «حاول مرة أخرى» (the DB counts attempts; previous result in `quick_answers` is restored on reload). Final summary: correct/total on first attempt. Errors: `NOT_ALLOWED` (lost access) → paywall; `OPTION_NOT_FOUND`.
+
+## 7. Account: Sign-up, Login, Session, Profile
+### 7.1 Sign-up (`/signup`)
+Fields & validation (Zod mirrors DB; DB wins): full name 3–100; mobile `^01[0125][0-9]{8}$` (Arabic-Indic digits normalized); password ≥ 8 + confirmation; governorate (required); educational administration (optional; list = administrations of the chosen governorate where `is_active`; changing governorate clears it); **track** (required; only `tracks.is_active=true`, grouped by stage/grade); guardian mobile (optional, same regex); terms consent. Submit: `auth.signUp({email: `${phone}@students.local`, password, options:{data:{full_name, governorate_id, administration_id, track_id, guardian_phone, device_id}}})`. The DB trigger creates the profile + trial. **Trigger failures surface from Auth as a generic "Database error saving new user"** → pre-validate everything (active track, administration∈governorate, phone) and map that generic error to «تعذر إنشاء الحساب، راجع البيانات». "User already registered" → «رقم الموبايل مسجّل بالفعل». After success: `register_session(device_id,'web')` then `/app`. If the new profile's `trial_ends_at <= now` (repeat claimant) → show «لا توجد تجربة مجانية متاحة لهذا الرقم/الجهاز» and send to `/app/subscribe`.
+### 7.2 Login (`/login`)
+Mobile + password → `signInWithPassword({email: `${phone}@students.local`})` → `register_session(device_id,'web')` (ends the Android/other-device session). Generic error «بيانات الدخول غير صحيحة» (no account enumeration). `?next=` redirect (same-origin paths only). Staff accounts (no profile) rejected.
+### 7.3 Device id & single session
+`device_id` = UUID generated once and kept in `localStorage` (try/catch; in-memory fallback). **SessionGuard**: call `session_is_current()` every 30 s, on tab focus, and before critical calls; `false` or any `SESSION_REPLACED` → non-dismissible dialog «تم تسجيل الدخول من جهاز آخر» → sign-out. Blocked/expired token → sign-out to `/login`.
+### 7.4 Forgot password (`/forgot`)
+Explains that e-mail reset isn't available; shows a prefilled WhatsApp message (name + mobile) to `NEXT_PUBLIC_SUPPORT_WHATSAPP`. No fake "we sent you an email".
+### 7.5 Profile (`/app/profile`)
+Editable: `full_name` (3–100), `guardian_phone` — via `profiles` update of **only** these two columns (the DB grants nothing else). Read-only: phone, governorate, administration, stage/track, access status (trial days left / subscription term and end date), account created. «لتغيير بيانات أخرى تواصل مع الدعم» (WhatsApp link). Sign-out button. No account deletion.
+
+## 8. Trial, Subscription & Access UX
+- **Status badge everywhere**: «تجربة مجانية — باقٍ N يوم» / «مشترك — الترم X حتى DD/MM/YYYY» / «اشتراكك منتهي» / «الحساب موقوف».
+- **Paywall panel** (used for locked terms/lessons/exams): explains «الاشتراك بالترم كاملًا يفتح كل مواد مسارك» (never per subject), shows the price for (student's track, that term), and a CTA to `/app/subscribe?term=`.
+- **Subscribe page** (`/app/subscribe`): terms list; for each: state (مفتوح/مغلق), price from `plans` (active plan for `track_id = profile.track_id` and the term; **read `plans` filtered by own track**), subscription end if active. If no active plan → «السعر غير متاح بعد» (`NO_PLAN_FOR_TRACK_TERM`). If the term's `access_ends_at` is null or past → disable purchase with «الاشتراك في هذا الترم غير متاح حاليًا» (UX; admin sets it yearly). Show payment instructions text (env), exact amount, and the request form (§9).
+- Trial covers all terms; when the trial ends, access falls back to subscriptions per term.
+- Renewal = a new payment request for the next term (or the same term after expiry). No auto-renew, no cancel.
+
+## 9. Payments
+- Form (`/app/subscribe`): term, **sender mobile** (`egypt_phone`), optional proof image (jpeg/png/webp ≤ 5 MB; client check → `FILE_TYPE_NOT_ALLOWED`/`FILE_TOO_LARGE`; preview). Upload first to private bucket `payment-proofs` at path `<uid>/<uuid>-<file>` (path **must start with the user id** or `INVALID_PROOF_PATH`), then `create_payment_request(term, sender_phone, proof_path?)` (amount is taken from the plan by the DB — there is **no amount field** in the form; show it as read-only text from the plan). If the RPC fails after upload, delete the uploaded file (best effort).
+- Errors: `PENDING_REQUEST_EXISTS` (DB rule: at most ONE pending request per student **and term** — disable the form for that term while one is pending and show the existing request; other terms stay purchasable), `ALREADY_SUBSCRIBED`, `NO_PLAN_FOR_TRACK_TERM`, `ACCOUNT_BLOCKED`, `INVALID_PROOF_PATH`.
+- **My requests** (`/app/payments`): `payment_requests` of the student with status chips (قيد المراجعة / مقبول / مرفوض), amount, term, date, reject reason; proof thumbnail via signed URL; after rejection a new request may be sent; after approval link to the term.
+- Notifications `payment_approved` / `payment_rejected` arrive via the notifications feed; access refresh: on approval, re-read profile+subscriptions and invalidate content/exam queries.
+
+## 10. Home, Notifications, Year-end
+- **Home** (`/app`): greeting by first name; status badge; **upcoming/live exams** (from `my_exams`, next 7 days, countdown); **continue learning** (last opened item/lesson from `item_progress` + lessons); latest notifications (3); new result banner if `results_available` unread; if expired → prominent subscribe card.
+- **Notifications** (`/app/notifications`): `notifications` own rows (kinds seen: `announcement`, `payment_approved`, `payment_rejected`, `results_available`; render unknown kinds generically), unread highlighted, mark one/all read (update only `read_at`), pagination (20), unread badge (`count head`), deep-link by `kind`/`data` (e.g. `exam_id`). Refresh by polling every 60 s and on focus (no Realtime).
+- **Year-end report** (`/app/report`): only if `year_end_reports` has a row; shows academic year and generated date; «تحميل التقرير» → `getReportUrl` (NOT_WIRED until bucket exists → friendly "غير متاح حاليًا"). If `details_deleted_at` is set, explain that detailed results were removed after the report.
+
+## 11. Exams (highest-risk area — implement with the most care)
+### 11.1 Data model (via RPC only — students have no table access)
+`my_exams()` → rows: `exam_id, title, course_id, term_id, session_id, session_name, starts_at, ends_at, duration_minutes, phase (upcoming|open|in_progress|submitted|missed), has_access, attempt_id, result_visible, server_now`. Course name via `courses` (readable). `start_attempt(exam)` → attempt id (resumes). `get_attempt_paper(attempt)` → `{attempt:{id,status,deadline_at,server_now,remaining_seconds}, questions:[{id,position,type,prompt_html,points,options:[{id,text_html}],answer:{option_id,text}}]}` (question and option order are **random per attempt and stored by the DB — render exactly in the returned order, never reshuffle**; essay questions come last). `save_answer(attempt, question, option?, text?)`; `attempt_heartbeat(attempt)` → `{status, server_now, remaining_seconds}`; `submit_attempt(attempt)` → `'submitted'|'auto_submitted'` (idempotent); `my_results()`.
+### 11.2 Exams list (`/app/exams`)
+Sections: متاح الآن (open + in_progress) · قادم · تم التسليم · فاتك. Card: title, course name, session name, date/time in Cairo, duration, live countdown computed from `server_now` offset (never the device clock alone). Buttons: `open` → «ابدأ الامتحان»; `in_progress` → «استكمال الامتحان»; `upcoming` → none (countdown); `submitted` → «تم التسليم» (+ result link if `result_visible`); `missed` → «فاتك الامتحان». `has_access=false` → card shows paywall CTA instead of a start button. Auto-refresh the list every 30 s and at `starts_at`.
+### 11.3 Pre-start page (`/app/exams/[examId]`)
+Shows what `my_exams` gives (title, course, session, time, duration) + generic rules: strict timer from the server, single device, answers auto-saved, automatic submission when time ends or after prolonged disconnection, late entry allowed only during a limited window with the remaining time only. A confirm checkbox then «ابدأ». Start errors → Arabic messages and state: `NOT_STARTED` (countdown), `ENTRY_CLOSED`, `ALREADY_SUBMITTED` (→ list), `NO_ACTIVE_SUBSCRIPTION` (paywall), `NOT_IN_AUDIENCE`, `EXAM_NOT_AVAILABLE`, `ACCOUNT_BLOCKED`, `SESSION_REPLACED`, `COULD_NOT_CREATE_ATTEMPT` (retry).
+### 11.4 Attempt page (`/app/exams/[examId]/attempt`) — mandatory behaviors
+1. **Boot:** `start_attempt` → `get_attempt_paper`; keep the attempt in a dedicated store; on reload resume the same attempt with saved answers and the remaining time.
+2. **Timer:** compute `offset = server_now − Date.now()` on every response (`server-clock.ts`); remaining = `deadline_at − (Date.now()+offset)`; never trust the device clock. Always-visible countdown; warning color ≤ 5 min; stronger alert ≤ 1 min; `aria-live` announcements each minute and every 10 s in the last minute. Re-sync with `attempt_heartbeat` every 30 s and on tab focus. At 0: flush pending answers, call `submit_attempt`, show «انتهى الوقت وتم تسليم امتحانك».
+3. **Answers:** MCQ saves immediately on selection (allow clearing → send both null); essay saves after 800 ms debounce and on blur (max 20,000 chars; counter). Per-question save state: saving / saved / failed(retry). Last-write-wins per question.
+4. **Navigator:** question grid (answered / unanswered / flagged-for-review — flags are local-only), previous/next, bottom sheet on mobile.
+5. **Offline:** detect offline/online; failed saves go to `answer-queue` (localStorage, last value per question, try/catch); a banner explains «لا يوجد اتصال — إجاباتك محفوظة على جهازك»; on reconnect, flush the queue **before** anything else, in order, then resume heartbeats. The server auto-submits after the disconnect grace (default 5 min) — show an explicit warning. After a missed deadline: `TIME_UP`/`ATTEMPT_CLOSED` → «تم تسليم امتحانك» screen (data already saved is kept).
+6. **Submit:** «تسليم الامتحان» → dialog with counts of unanswered/flagged → `submit_attempt` (idempotent, ignore double clicks) → success screen → exams list. After submission the paper can **never** be reopened (`ATTEMPT_CLOSED`) and no correct answers are shown.
+7. **Session lock:** any `SESSION_REPLACED` → non-dismissible dialog → sign-out (saved answers remain in DB).
+8. **Safety:** `beforeunload` confirmation during the attempt; back-button guard; no copy-paste restrictions, no proctoring/camera. Never display `is_correct` (the paper doesn't contain it — assert in tests).
+9. **Content rendering:** `prompt_html` and `text_html` sanitized with the same DOMPurify policy; images click-to-zoom; no horizontal scroll at 360 px; LTR fragments (formulas/numbers) isolated with `bdi`/`dir="ltr"` spans.
+10. **Accessibility:** full keyboard operation (arrow keys between options, Enter to select), visible focus, screen-reader labels.
+### 11.5 Anti-abuse expectations
+All enforcement is server-side (deadline, audience, single attempt, late-entry). The client only reflects it. Do not implement client-only "security" claims.
+
+## 12. Results (`/app/results`)
+From `my_results()` (rows appear only after admin approval **and** all sessions ended): exam title, MCQ score, essay score, total, `max_score`, percentage computed client-side (`total/max`, 1 decimal), date. Exams with `result_visible=false` or still unapproved show «النتيجة لم تُعتمد بعد» (no numbers). No per-question answers or correct answers are ever shown. No ranking/comparison with other students.
+
+## 13. Landing & Public Pages
+`/`: hero with the value proposition, «ابدأ تجربتك المجانية 30 يومًا» + «تسجيل الدخول»; features (شرح منظم، أسئلة سريعة، امتحانات مركزية، متابعة تقدمك); how it works (3 steps); pricing note («الاشتراك بالترم كاملًا — السعر يظهر بعد التسجيل حسب مسارك»; **do not hard-code prices**); FAQ (التجربة، الاشتراك، الجهاز الواحد، الفيديو على الأندرويد)؛ Android download link; footer (الشروط، الخصوصية، الدعم). `/terms`, `/privacy`: placeholder legal text clearly marked and editable from one file. SEO: Arabic title/description, canonical, OG image placeholder, `robots` allow public only (`/app` noindex).
+
+## 14. Database-to-UI Mapping (authoritative; verify every name in `06_SCHEMA_COLUMNS.md`)
+| Screen | Reads | Writes / RPC | Notes |
+|---|---|---|---|
+| Sign-up | `governorates, administrations, stages, tracks(is_active)` | `auth.signUp` (metadata → trigger creates `profiles`, `trial_claims`) | pre-validate; generic trigger error mapped |
+| Login/session | `profiles`(own) | `auth.signInWithPassword`, `register_session`, `session_is_current` | device_id |
+| Access state | `profiles`(own), `subscriptions`(own), `terms` | — | mirror of `student_has_access` |
+| Courses | `track_courses`, `courses`, `terms`, `item_progress` | — | locked terms don't fetch lessons |
+| Lessons | `lessons`(RLS), `lesson_items`(RLS) | `mark_item_progress` | published only; never render android-only URL |
+| Quick questions | `quick_questions`(id,item_id,prompt,sort_order), `v_quick_question_options`, `quick_answers`(own) | `answer_quick_question` | never select `explanation` |
+| Plans/subscribe | `plans`(active, own track), `terms`(access_ends_at), `subscriptions`(own) | — | per-term only |
+| Payments | `payment_requests`(own), storage `payment-proofs` | upload, `create_payment_request` | path `<uid>/…` |
+| Exams | `courses` (names) | `my_exams, start_attempt, get_attempt_paper, save_answer, attempt_heartbeat, submit_attempt` | no table access |
+| Results | — | `my_results` | after approval |
+| Notifications | `notifications`(own) | update `read_at` only | polling |
+| Profile | `profiles`(own), refs | update `full_name, guardian_phone` only | rest read-only |
+| Year-end | `year_end_reports`(own) | — | download NOT_WIRED |
+
+## 15. API & Supabase Integration Requirements
+- Implement `StudentApi` (one method per row above) with **both** adapters: `data/supabase/*` is the product; `data/mock/*` mirrors DB rules and error codes for dev/e2e (controllable clock, offline toggle, session replacement, payment approval hooks, exam phase control via `window.__mock` in test mode only).
+- `schema-map.ts` is generated from `06_SCHEMA_COLUMNS.md`; a unit test scans the Supabase adapter for table/column/RPC/arg/enum names and **fails on any name not in the map** (also forbids `select('*')` on tables with sensitive columns, and any `explanation`/`is_correct` selection).
+- Contract tests (`tests/contract/*`) run the real adapter against a **dedicated test Supabase project** (`TEST_SUPABASE_URL`, `TEST_SUPABASE_ANON_KEY`, test users created via the signup API with metadata; admin-only fixtures prepared by a documented SQL script). Cover per row: success, one denial, one constraint error. If no test project is configured, mark skipped and say so in `TEST_REPORT.md`.
+- Auth: Supabase session in localStorage; auto-refresh; on `SIGNED_OUT` clear TanStack Query cache and stores. Query keys per feature; mutations invalidate exact keys (e.g. payment approved → access, lessons, exams).
+- Time: all server timestamps are ISO with offset; display in `Africa/Cairo`, Latin digits.
+- Storage: proofs only via signed URLs (short-lived); content images are public URLs.
+
+## 16. UI/UX Requirements
+Mobile-first, calm study-focused design from the design tokens; RTL-correct icons/chevrons; cards with generous spacing; progress bars/rings; skeleton loaders; toasts for success, inline for forms, blocking dialogs for destructive/session events; never lose typed input on recoverable errors; copy that is warm, short, Egyptian-friendly MSA; large readable Arabic typography for lessons (≥ 17 px mobile); dark mode **not** required; exam page is distraction-free (hide global nav, keep timer + navigator). Empty states always suggest the next action.
+
+## 17. Validation & Error Handling
+Client validation mirrors DB; **server errors win**. One `errors.ts` Arabic map (unknown → «حدث خطأ غير متوقع» + copy-code). Cover: `UNAUTHENTICATED, NOT_ALLOWED, NOT_A_STUDENT, ACCOUNT_BLOCKED, SESSION_REPLACED, DEVICE_ID_REQUIRED, INVALID_PLATFORM, INVALID_STUDENT_PHONE, NO_ACTIVE_SUBSCRIPTION, EXAM_NOT_AVAILABLE, NOT_IN_AUDIENCE, NOT_STARTED, ENTRY_CLOSED, ALREADY_SUBMITTED, ATTEMPT_CLOSED, ATTEMPT_NOT_FOUND, TIME_UP, QUESTION_NOT_FOUND, OPTION_NOT_FOUND, INVALID_ANSWER, COULD_NOT_CREATE_ATTEMPT, PENDING_REQUEST_EXISTS, ALREADY_SUBSCRIBED, NO_PLAN_FOR_TRACK_TERM, INVALID_PROOF_PATH, FILE_TOO_LARGE, FILE_TYPE_NOT_ALLOWED, NETWORK_OFFLINE`, Auth errors (invalid credentials, user already registered, weak password, rate limited «محاولات كثيرة»), PostgREST codes (`42501`→NOT_ALLOWED, `23505`→DUPLICATE, `42703/42P01` → «خطأ في اتصال البيانات» + code, never raw JSON). Error boundaries per route; retry buttons; offline banner.
+
+## 18. Security & RLS Requirements
+No service key; no secrets in bundle/repo; strict CSP + `X-Frame-Options: DENY` + `Referrer-Policy` + `Permissions-Policy` in `next.config`; all DB-sourced HTML through DOMPurify; no PII in URLs/logs; `localStorage` only for: Supabase session, `device_id`, answer queue, UI prefs (every access in try/catch); `?next=` open-redirect protection; no student data in SSR/HTML for `/app`; the correct answers are never present in any response the client requests (assert in tests: paper JSON has no `is_correct`, quick options come from the safe view); video URLs never rendered on web; students can write only `profiles(full_name,guardian_phone)`, `notifications.read_at`, `item_progress` (via RPC), proofs bucket (own folder). Rate-limit friendliness: debounce saves, no tight polling loops (heartbeat 30 s, lists 30–60 s).
+
+## 19. Implementation Plan (gate each phase: `pnpm typecheck && pnpm lint && pnpm test`)
+- **Phase 0 — Audit** any existing `apps/student-web` code → `docs/AUDIT.md` (keep / rebuild). Generate `schema-map.ts` from `06_SCHEMA_COLUMNS.md`.
+- **Phase 1 — Foundations:** monorepo wiring, design tokens, layout, i18n, error map, StudentApi + both adapters (auth/refs), schema-map test, device id, SessionGuard.
+- **Phase 2 — Auth & account:** landing, signup, login, forgot, profile, access state.
+- **Phase 3 — Learning:** courses, term gating, lesson viewer, items, quick questions, progress.
+- **Phase 4 — Subscription & payments & notifications & home.**
+- **Phase 5 — Exams:** list, pre-start, attempt (timer, autosave, offline queue, submit, session lock), results. Heaviest testing here.
+- **Phase 6 — Year-end viewer, polish, accessibility, performance, SEO, security headers.**
+- **Phase 7 — Contract tests on the real Supabase test project, e2e, `docs/SCHEMA_GAPS.md`, `docs/OPEN_QUESTIONS.md`, `TEST_REPORT.md`.**
+Commit per phase listing screens done and acceptance IDs satisfied.
+
+## 20. Testing & Acceptance Criteria
+Unit: errors map, access computation, server-clock offset, answer-queue (ordering, last-value-wins), sanitizer (script/onerror/javascript:/foreign-host images stripped), validators, schema-map scan. E2E (Playwright, mock adapter, Chromium **390×844 and 1280×800**; attempt flows on mobile mandatory): every ID below, test titles start with the ID. Contract tests: §15.
+Seed (mock): 27 governorates + sample administrations, grade with tracks (علمي علوم, أدبي), courses (فيزياء, كيمياء, لغة عربية), 2 terms (term 1 with `access_ends_at`), plan 300 EGP (علمي, term 1), published lessons incl. article/document/Android-only video/quick questions, a draft lesson, exam (2 MCQ + 1 essay, Giza & Cairo sessions); students: s1,s2 Giza-science (trial), s3 Cairo-science, s4 Giza-arts, s5 expired trial, s6 blocked, s7 subscribed term 1.
+**A. Public & sign-up** — A1 landing content/SEO/RTL; A2 logged-in user redirected from `/`,`/login`; A3 protected routes redirect to `/login?next=`; A4 valid sign-up → `/app`, badge «تجربة… 30 يومًا»; A5 field validation messages (name, phone, password/confirm, governorate, track, guardian phone, consent); A6 administration list follows governorate and clears on change; A7 only active tracks selectable; A8 duplicate phone → «مسجّل بالفعل»; A9 repeat device/phone → no-trial message + subscribe CTA; A10 generic trigger error mapped to a friendly message; A11 derived e-mail never shown.
+**B. Login & session** — B1 login ok/wrong password/rate-limit messages; B2 staff account rejected; B3 two contexts → first gets non-dismissible «جهاز آخر» dialog within 30 s or on next call; B4 Android replacement simulated; B5 logout clears caches; B6 `/forgot` shows WhatsApp guidance, no fake email claim; B7 `next` only same-origin; B8 `device_id` persists, works with storage disabled.
+**C. Access** — C1 trial shows all terms open + correct days left; C2 expired (s5) → all terms locked, paywall, results/notifications/profile still work; C3 locked term never queries lessons (spy) and shows paywall (not empty state); C4 open term with no lessons shows the empty state (not paywall); C5 blocked (s6) sees only block screen + sign-out; C6 s7 subscribed term 1 open, term 2 locked; C7 approval during session unlocks without re-login; C8 expiry flips to locked; C9 **no screen offers per-subject price/subscription** (static + e2e).
+**D. Learning** — D1 courses = student's track only (s4 doesn't see physics); D2 per-term tabs + lock icons; D3 drafts/archived never visible, direct URL → not found; D4 items in order; D5 article sanitized (script/onerror/js: links/foreign images removed; links `noopener`); D6 document link opens new tab; D7 **Android-only video: no URL in DOM/network-visible UI, card + app link**; D8 quick questions load without `explanation`/correct flag (network assert); D9 answer → correct/incorrect + correct option + explanation; retry increments attempts; state restored on reload; D10 progress opened/completed never regresses, bars update and persist; D11 continue-learning on home; D12 lost access mid-lesson → paywall.
+**E. Subscription & payments** — E1 subscribe page lists terms with state and the student's track price from `plans`; E2 no plan → «السعر غير متاح»; E3 term with null/past `access_ends_at` → purchase disabled; E4 request with sender phone only succeeds; E5 invalid sender phone/6 MB/pdf rejected before any request; E6 proof upload path starts with `<uid>/`; failed RPC cleans the upload; E7 pending request blocks a duplicate (`PENDING_REQUEST_EXISTS` shown); E8 `ALREADY_SUBSCRIBED`; E9 my-requests statuses + reject reason + resubmit; E10 approval notification + access refresh; E11 amount is read-only from the plan (no amount input).
+**F. Exams list** — F1 s1 sees Giza session, s3 Cairo, s4 none; F2 sections by phase; F3 countdown uses `server_now` (device clock skewed ±10 min doesn't change it); F4 start button only at `open`; resume at `in_progress`; none for submitted/missed; F5 `has_access=false` → paywall CTA; F6 list refreshes at session start without reload.
+**G. Attempt** — G1 start → 3 questions, essay last, timer ≈ duration; G2 order stable across reload and differs between s1/s2 (mock seeds); G3 paper JSON contains no `is_correct`; G4 MCQ saves instantly, change/clear works, persists after reload; G5 essay debounce 800 ms + blur, 20,000-char cap; G6 per-question save indicators incl. failure/retry; G7 navigator states + local flags persist; G8 late entry at exactly 30:00 allowed with remaining time only, 30:01 → `ENTRY_CLOSED` (mock window = default); G9 resume restores answers and remaining time; G10 warnings at 5 min/1 min + aria-live; G11 timer zero → flush + auto-submit + closed screen (including an unsaved essay draft); G12 manual submit dialog counts; double click harmless; reopening → «تم التسليم»; G13 `ALREADY_SUBMITTED` on restart; G14 `beforeunload` + back guard; G15 offline: banner, local queue, timer continues; G16 reconnect flushes queue in order, no loss/duplicates; G17 offline > grace → server auto-submitted → closed screen with saved answers kept; G18 return after deadline → `TIME_UP/ATTEMPT_CLOSED` handled; G19 `SESSION_REPLACED` mid-exam → locked dialog → sign-out; G20 Cairo student cannot open Giza attempt (`NOT_IN_AUDIENCE`); another student's attemptId → `ATTEMPT_NOT_FOUND`; G21 forged option from another question → `OPTION_NOT_FOUND`; text for MCQ → `INVALID_ANSWER`; G22 sanitized question HTML, zoomable images, no horizontal scroll at 360 px, LTR isolation for formulas; G23 full keyboard operation.
+**H. Results** — H1 nothing before approval; H2 approved but a session still running → still hidden; H3 after approval & all sessions ended: MCQ + essay = total / max and % correct (e.g. 5 + 4 = 9/10 = 90 %); H4 no per-question detail anywhere; H5 no data of other students; H6 `results_available` notification links to the result.
+**I. Notifications, profile, report** — I1 unread badge/list/mark one/all read persists; I2 announcements appear within 60 s polling or on focus; I3 unknown kinds render generically; I4 edit name/guardian phone with DB rules; I5 other fields read-only + support link; I6 forging an update to track/is_blocked/trial → `NOT_ALLOWED`; I7 `/app/report` hidden without a report; with one shows year and friendly "not available" download until wired.
+**J. Security & quality** — J1 `/app/*` HTML contains no student data (SSR check); J2 security headers present and CSP doesn't break allowed images; J3 bundle/repo scan: no service key, no `dangerouslySetInnerHTML` without sanitizer, no PII in URLs/logs; J4 `localStorage` keys limited to the allowed list; J5 schema-map test passes (adapter only uses names present in `06_SCHEMA_COLUMNS.md`; no `explanation`/`is_correct` selects); J6 every screen has loading/empty/error states; J7 all text Arabic/RTL, Latin digits, Cairo time; J8 a11y (keyboard, focus, aria, contrast) on the main flows; J9 360/390/768/1280 widths without horizontal scroll, touch targets ≥ 44 px; J10 no `console.error` in any scenario; J11 **no dead buttons** (automated crawl of every visible control per state asserts a real effect or a handled error); J12 `next build` OK, Lighthouse (mobile, local) ≥ 90 performance/accessibility/SEO on `/`; J13 dependency scan: only allowed libraries; J14 `docs/SCHEMA_GAPS.md` lists every §2 gap; J15 contract tests pass or are explicitly skipped with a reason.
+**Definition of Done:** build OK; 0 TypeScript/ESLint errors; every ID passing (or explicitly justified); `TEST_REPORT.md` (ID, pass/fail/skip, note); `AUDIT.md`, `SCHEMA_GAPS.md`, `OPEN_QUESTIONS.md`, `DECISIONS.md` delivered.

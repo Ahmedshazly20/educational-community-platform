@@ -1,0 +1,13 @@
+{
+  "name": "thanaweya-community-monorepo",
+  "private": true,
+  "scripts": {
+    "typecheck": "pnpm --filter \"@thanaweya/*\" typecheck",
+    "lint": "pnpm --filter \"@thanaweya/*\" lint",
+    "test": "pnpm --filter \"@thanaweya/*\" test",
+    "test:contract": "pnpm --filter \"@thanaweya/student-core\" test:contract"
+  },
+  "devDependencies": {
+    "typescript": "^5.3.3"
+  }
+}

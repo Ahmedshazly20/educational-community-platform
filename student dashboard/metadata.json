@@ -1,0 +1,6 @@
+{
+  "name": "مجتمع ثانوية عامة",
+  "description": "منصة تعليمية متكاملة لطلاب الثانوية العامة في مصر — دروس منظمة، أسئلة سريعة، وامتحانات مركزية.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

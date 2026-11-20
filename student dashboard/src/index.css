@@ -1,0 +1,146 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "IBM Plex Sans Arabic", system-ui, -apple-system, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, monospace;
+  --color-g700: #187750;
+  --color-g800: #125c3e;
+  --color-g600: #1e8f61;
+  --color-g100: #e8f5ef;
+  --color-g50: #f3faf6;
+}
+
+@layer base {
+  html {
+    font-family: "IBM Plex Sans Arabic", system-ui, -apple-system, sans-serif;
+    scroll-behavior: smooth;
+  }
+
+  body {
+    overflow-x: hidden;
+    background-color: #f8faf8;
+    color: #0f172a;
+  }
+
+  button,
+  a,
+  input,
+  select,
+  textarea {
+    &:focus-visible {
+      outline: 2px solid #187750;
+      outline-offset: 2px;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Arabic lesson & exam rich HTML typography */
+.prose-arabic {
+  font-size: 1.0625rem;
+  line-height: 1.95;
+  color: #1e293b;
+}
+
+.prose-arabic h2 {
+  font-size: 1.375rem;
+  font-weight: 700;
+  color: #0f172a;
+  margin-top: 1.75rem;
+  margin-bottom: 0.75rem;
+  line-height: 1.45;
+}
+
+.prose-arabic h3 {
+  font-size: 1.1875rem;
+  font-weight: 600;
+  color: #0f172a;
+  margin-top: 1.35rem;
+  margin-bottom: 0.5rem;
+  line-height: 1.5;
+}
+
+.prose-arabic h4 {
+  font-size: 1.0625rem;
+  font-weight: 600;
+  color: #334155;
+  margin-top: 1.1rem;
+  margin-bottom: 0.4rem;
+}
+
+.prose-arabic p {
+  margin-bottom: 1rem;
+}
+
+.prose-arabic ul,
+.prose-arabic ol {
+  margin-bottom: 1rem;
+  padding-inline-start: 1.5rem;
+}
+
+.prose-arabic ul {
+  list-style-type: disc;
+}
+
+.prose-arabic ol {
+  list-style-type: decimal;
+}
+
+.prose-arabic li {
+  margin-bottom: 0.4rem;
+}
+
+.prose-arabic blockquote {
+  border-inline-start: 2px solid #cbd5e1;
+  padding-inline-start: 1rem;
+  color: #475569;
+  margin: 1.25rem 0;
+}
+
+.prose-arabic a {
+  color: #187750;
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+
+.prose-arabic table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 1.25rem 0;
+  font-size: 0.9375rem;
+}
+
+.prose-arabic th,
+.prose-arabic td {
+  border: 1px solid #e2e8f0;
+  padding: 0.625rem 0.75rem;
+  text-align: start;
+}
+
+.prose-arabic th {
+  background-color: #f1f5f9;
+  font-weight: 600;
+}
+
+.prose-arabic img {
+  max-width: 100%;
+  height: auto;
+  border-radius: 0.75rem;
+  border: 1px solid #e2e8f0;
+  margin: 1rem 0;
+  cursor: zoom-in;
+}

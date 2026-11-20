@@ -1,0 +1,101 @@
+export const tokens = {
+  colors: {
+    primary: {
+      g50: '#f0fdf4',
+      g100: '#dcfce7',
+      g200: '#bbf7d0',
+      g300: '#86efac',
+      g400: '#4ade80',
+      g500: '#22c55e',
+      g600: '#16a34a',
+      g700: '#187750', // Primary brand green
+      g800: '#166534',
+      g900: '#14532d',
+      g950: '#052e16',
+    },
+    neutral: {
+      white: '#ffffff',
+      gray50: '#f9fafb',
+      gray100: '#f3f4f6',
+      gray200: '#e5e7eb',
+      gray300: '#d1d5db',
+      gray400: '#9ca3af',
+      gray500: '#6b7280',
+      gray600: '#4b5563',
+      gray700: '#374151',
+      gray800: '#1f2937',
+      gray900: '#111827',
+      black: '#000000',
+    },
+    status: {
+      successBg: '#ecfdf5',
+      successText: '#065f46',
+      successBorder: '#a7f3d0',
+      warningBg: '#fffbeb',
+      warningText: '#92400e',
+      warningBorder: '#fde68a',
+      dangerBg: '#fef2f2',
+      dangerText: '#991b1b',
+      dangerBorder: '#fecaca',
+      infoBg: '#eff6ff',
+      infoText: '#1e40af',
+      infoBorder: '#bfdbfe',
+    },
+    surface: {
+      background: '#f8fafc',
+      card: '#ffffff',
+      overlay: 'rgba(0, 0, 0, 0.5)',
+      inputBg: '#ffffff',
+      border: '#e2e8f0',
+      borderFocus: '#187750',
+    },
+  },
+  spacing: {
+    xs: 4,
+    sm: 8,
+    md: 12,
+    base: 16,
+    lg: 20,
+    xl: 24,
+    '2xl': 32,
+    '3xl': 40,
+    '4xl': 48,
+  },
+  radius: {
+    none: 0,
+    sm: 4,
+    md: 8,
+    lg: 12,
+    xl: 16,
+    '2xl': 24,
+    full: 9999,
+  },
+  typography: {
+    fontFamily: {
+      regular: 'IBMPlexSansArabic-Regular',
+      medium: 'IBMPlexSansArabic-Medium',
+      semiBold: 'IBMPlexSansArabic-SemiBold',
+      bold: 'IBMPlexSansArabic-Bold',
+    },
+    fontSize: {
+      xs: 12,
+      sm: 14,
+      base: 16,
+      lg: 18,
+      xl: 20,
+      '2xl': 24,
+      '3xl': 30,
+    },
+    lineHeight: {
+      tight: 1.25,
+      normal: 1.5,
+      relaxed: 1.75,
+      article: 1.9, // Article requirement >= 1.9
+    },
+  },
+  touchTarget: {
+    minSize: 48, // Accessible touch target >= 48 dp
+  },
+} as const;
+
+export type Tokens = typeof tokens;
