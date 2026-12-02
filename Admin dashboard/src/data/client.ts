@@ -8,6 +8,7 @@ import type {
   DashboardSummary,
   DeviceSession,
   EssayAnswerAdminRow,
+  EssayGradingRow,
   Exam,
   ExamAttempt,
   ExamQuestion,
@@ -18,6 +19,7 @@ import type {
   GradeImportRow,
   GradingBatch,
   GradingExportRow,
+  GradingProgress,
   Lesson,
   LessonItem,
   LessonItemType,
@@ -42,6 +44,7 @@ import type {
   Term,
   Track,
   TrackCourse,
+  Unit,
   YearEndReport,
 } from './types';
 
@@ -259,19 +262,29 @@ export interface AdminApi {
   ): Promise<AllowedLinkDomain>;
   deleteAllowedLinkDomain(id: string): Promise<void>;
 
-  // Content Management
+  // Content Management & Units
+  getUnits(courseId: string, termId: string): Promise<Unit[]>;
+  createUnit(input: { course_id: string; term_id: string; title: string }): Promise<Unit>;
+  updateUnit(unitId: string, input: { title: string }): Promise<Unit>;
+  reorderUnits(
+    rows: Array<{ id: string; course_id: string; term_id: string; title: string; sort_order: number }>
+  ): Promise<void>;
+  deleteUnit(unitId: string): Promise<void>;
+
   getLessons(filter: LessonsFilter): Promise<PaginatedResult<LessonWithContext>>;
   getLessonDetail(lessonId: string): Promise<LessonDetailData>;
   createLesson(input: {
     course_id: string;
     term_id: string;
+    unit_id?: string | null;
     title: string;
     summary: string | null;
   }): Promise<Lesson>;
   updateLessonMeta(
     lessonId: string,
-    input: { title: string; summary: string | null }
+    input: { title: string; summary: string | null; unit_id?: string | null }
   ): Promise<Lesson>;
+  moveLessonToUnit(lessonId: string, unitId: string | null): Promise<Lesson>;
   setLessonStatus(lessonId: string, status: LessonStatus): Promise<Lesson>;
   reorderLessons(
     rows: Array<{ id: string; course_id: string; term_id: string; title: string; sort_order: number }>
@@ -449,6 +462,9 @@ export interface AdminApi {
   getQuestionStats(examId: string): Promise<QuestionStatRow[]>;
 
   // Grading & Results
+  listEssaysForGrading(examId: string, onlyUngraded?: boolean): Promise<EssayGradingRow[]>;
+  gradeEssay(answerId: string, score: number): Promise<void>;
+  getGradingProgress(examId: string): Promise<GradingProgress>;
   getGradingBatches(examId: string): Promise<GradingBatch[]>;
   exportGrading(examId: string): Promise<{ batch: GradingBatch; rows: GradingExportRow[] }>;
   importGrades(batchId: string, rows: GradeImportRow[], aiGraded: boolean): Promise<void>;

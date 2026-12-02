@@ -5,7 +5,12 @@ import type {
   ImportErrorDetail,
   QuestionType,
 } from '../data/types';
+import { AppError } from './errors';
+import { downloadBlob } from './download';
 import { parseDecimalInput } from './format';
+
+export const XLSX_MIME =
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 
 export const GRADING_EXPORT_HEADERS = [
   'answer_code',
@@ -41,19 +46,81 @@ export interface QuestionsParseResult {
   errors: ImportErrorDetail[];
 }
 
+/**
+ * SheetJS with `type: 'array'` returns an `ArrayBuffer` (in Node/modern browsers)
+ * or a plain `number[]` depending on runtime. Convert all variants into a real `Uint8Array`.
+ */
+function workbookToUint8Array(wb: XLSX.WorkBook): Uint8Array {
+  const raw: unknown = XLSX.write(wb, { type: 'array', bookType: 'xlsx' });
+  if (raw instanceof Uint8Array) return raw;
+  if (raw instanceof ArrayBuffer) return new Uint8Array(raw);
+  if (Array.isArray(raw)) return Uint8Array.from(raw);
+  if (ArrayBuffer.isView(raw)) {
+    return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+  }
+  throw new AppError('DOWNLOAD_FAILED');
+}
+
+export function xlsxBytesToBlob(bytes: Uint8Array | null | undefined): Blob {
+  if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0) {
+    throw new AppError('DOWNLOAD_FAILED');
+  }
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return new Blob([copy], { type: XLSX_MIME });
+}
+
+function readSpreadsheetBuffer(buffer: ArrayBuffer): XLSX.WorkBook {
+  const view = new Uint8Array(buffer);
+  const isZip = view.length >= 2 && view[0] === 0x50 && view[1] === 0x4b;
+  const isOle = view.length >= 4 && view[0] === 0xd0 && view[1] === 0xcf && view[2] === 0x11 && view[3] === 0xe0;
+  if (!isZip && !isOle) {
+    // Decode UTF-8 CSV/TSV text explicitly so Arabic characters don't suffer Latin-1 mojibake
+    const text = new TextDecoder('utf-8').decode(view).replace(/^\uFEFF/, '');
+    return XLSX.read(text, { type: 'string' });
+  }
+  return XLSX.read(buffer, { type: 'array' });
+}
+
+function getCellByAliases(row: Record<string, unknown>, aliases: ReadonlyArray<string>): unknown {
+  const normalizedMap = new Map<string, unknown>();
+  for (const [k, v] of Object.entries(row)) {
+    normalizedMap.set(k.trim().toLowerCase(), v);
+  }
+  for (const alias of aliases) {
+    const key = alias.trim().toLowerCase();
+    if (normalizedMap.has(key)) return normalizedMap.get(key);
+  }
+  return undefined;
+}
+
 export function buildQuestionsTemplateWorkbook(): Uint8Array {
   const ws = XLSX.utils.aoa_to_sheet([
     [...QUESTION_TEMPLATE_HEADERS],
     ['mcq', 'ما هي وحدة قياس شدة التيار الكهربي؟', 2, 'الأمبير', 'الفولت', 'الأوم', 'الواط', '', '', 1],
     ['essay', 'اشرح قانون أوم للدائرة المغلقة مع ذكر العوامل المؤثرة.', 5, '', '', '', '', '', '', ''],
   ]);
+  ws['!views'] = [{ rightToLeft: true }];
+  ws['!cols'] = [
+    { wch: 10 },
+    { wch: 45 },
+    { wch: 10 },
+    { wch: 18 },
+    { wch: 18 },
+    { wch: 18 },
+    { wch: 18 },
+    { wch: 18 },
+    { wch: 18 },
+    { wch: 14 },
+  ];
   const wb = XLSX.utils.book_new();
+  wb.Workbook = { Views: [{ RTL: true }] };
   XLSX.utils.book_append_sheet(wb, ws, 'Questions');
-  return XLSX.write(wb, { type: 'array', bookType: 'xlsx' }) as Uint8Array;
+  return workbookToUint8Array(wb);
 }
 
 export function parseQuestionsExcelBuffer(buffer: ArrayBuffer): QuestionsParseResult {
-  const wb = XLSX.read(buffer, { type: 'array' });
+  const wb = readSpreadsheetBuffer(buffer);
   const firstSheetName = wb.SheetNames[0];
   if (!firstSheetName) {
     return { valid: [], errors: [{ row: 0, code: 'EMPTY_OR_INVALID_FILE', message: 'الملف فارغ.' }] };
@@ -171,6 +238,9 @@ export function parseQuestionsExcelBuffer(buffer: ArrayBuffer): QuestionsParseRe
 }
 
 export function buildGradingExportWorkbook(rows: ReadonlyArray<GradingExportRow>): Uint8Array {
+  if (rows.length === 0) {
+    throw new AppError('EXPORT_NO_ESSAYS');
+  }
   const data = rows.map((r) => [
     r.answer_code,
     r.question_position,
@@ -180,9 +250,29 @@ export function buildGradingExportWorkbook(rows: ReadonlyArray<GradingExportRow>
     r.score ?? '',
   ]);
   const ws = XLSX.utils.aoa_to_sheet([[...GRADING_EXPORT_HEADERS], ...data]);
+  ws['!views'] = [{ rightToLeft: true }];
+  ws['!cols'] = [
+    { wch: 18 },
+    { wch: 16 },
+    { wch: 42 },
+    { wch: 56 },
+    { wch: 14 },
+    { wch: 12 },
+  ];
   const wb = XLSX.utils.book_new();
+  wb.Workbook = { Views: [{ RTL: true }] };
   XLSX.utils.book_append_sheet(wb, ws, 'Grading');
-  return XLSX.write(wb, { type: 'array', bookType: 'xlsx' }) as Uint8Array;
+  return workbookToUint8Array(wb);
+}
+
+export function exportGradingFile(
+  rows: ReadonlyArray<GradingExportRow>,
+  filename: string
+): { bytes: Uint8Array; blob: Blob } {
+  const bytes = buildGradingExportWorkbook(rows);
+  const blob = xlsxBytesToBlob(bytes);
+  downloadBlob(blob, filename);
+  return { bytes, blob };
 }
 
 export interface GradesParseResult {
@@ -193,7 +283,7 @@ export interface GradesParseResult {
 export function parseGradesImportBuffer(buffer: ArrayBuffer): GradesParseResult {
   let wb: XLSX.WorkBook;
   try {
-    wb = XLSX.read(buffer, { type: 'array' });
+    wb = readSpreadsheetBuffer(buffer);
   } catch {
     return { rows: [], errors: [{ row: 0, code: 'EMPTY_OR_INVALID_FILE', message: 'تعذر قراءة الملف.' }] };
   }
@@ -218,10 +308,15 @@ export function parseGradesImportBuffer(buffer: ArrayBuffer): GradesParseResult 
 
   rawRows.forEach((raw, idx) => {
     const rowNumber = idx + 2;
-    const answerCode = String(raw.answer_code ?? '').trim();
-    const pos = parseDecimalInput(raw.question_position);
-    const maxPoints = parseDecimalInput(raw.max_points);
-    const score = parseDecimalInput(raw.score);
+    const rawCode = getCellByAliases(raw, ['answer_code', 'كود الإجابة', 'الكود']);
+    const rawPos = getCellByAliases(raw, ['question_position', 'رقم السؤال', 'السؤال #']);
+    const rawMax = getCellByAliases(raw, ['max_points', 'الدرجة القصوى', 'أقصى درجة']);
+    const rawScore = getCellByAliases(raw, ['score', 'الدرجة']);
+
+    const answerCode = String(rawCode ?? '').trim();
+    const pos = parseDecimalInput(rawPos);
+    const maxPoints = parseDecimalInput(rawMax);
+    const score = parseDecimalInput(rawScore);
 
     if (!answerCode) {
       errors.push({ row: rowNumber, code: 'UNKNOWN_ANSWER_CODE', message: 'كود الإجابة مفقود.' });
@@ -273,7 +368,7 @@ export function parseAdministrationsExcelBuffer(buffer: ArrayBuffer): {
   rows: ParsedAdministrationRow[];
   errors: ImportErrorDetail[];
 } {
-  const wb = XLSX.read(buffer, { type: 'array' });
+  const wb = readSpreadsheetBuffer(buffer);
   const sheetName = wb.SheetNames[0];
   if (!sheetName || !wb.Sheets[sheetName]) {
     return { rows: [], errors: [{ row: 0, code: 'EMPTY_OR_INVALID_FILE', message: 'الملف فارغ.' }] };
@@ -301,17 +396,8 @@ export function parseAdministrationsExcelBuffer(buffer: ArrayBuffer): {
 }
 
 export function downloadUint8ArrayAsFile(bytes: Uint8Array, filename: string): void {
-  const blob = new Blob([bytes.buffer as ArrayBuffer], {
-    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-  });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+  const blob = xlsxBytesToBlob(bytes);
+  downloadBlob(blob, filename);
 }
 
 export function exportTableToXlsx(
@@ -322,8 +408,10 @@ export function exportTableToXlsx(
 ): void {
   const normalizedRows = rows.map((r) => r.map((v) => (v === null || v === undefined ? '' : v)));
   const ws = XLSX.utils.aoa_to_sheet([[...headers], ...normalizedRows]);
+  ws['!views'] = [{ rightToLeft: true }];
   const wb = XLSX.utils.book_new();
+  wb.Workbook = { Views: [{ RTL: true }] };
   XLSX.utils.book_append_sheet(wb, ws, sheetName);
-  const bytes = XLSX.write(wb, { type: 'array', bookType: 'xlsx' }) as Uint8Array;
+  const bytes = workbookToUint8Array(wb);
   downloadUint8ArrayAsFile(bytes, filename);
 }

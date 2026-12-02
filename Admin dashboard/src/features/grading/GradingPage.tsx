@@ -11,11 +11,7 @@ import { hasPermission } from '../../lib/permissions';
 import { useNotify } from '../../hooks/useNotify';
 import { formatCairoDateTime, parseDecimalInput } from '../../lib/format';
 import { AppError } from '../../lib/errors';
-import {
-  buildGradingExportWorkbook,
-  downloadUint8ArrayAsFile,
-  parseGradesImportBuffer,
-} from '../../lib/xlsx';
+import { exportGradingFile, parseGradesImportBuffer } from '../../lib/xlsx';
 import {
   Button,
   EmptyState,
@@ -28,12 +24,14 @@ import {
   Surface,
 } from '../../components/ui/Primitives';
 import { ConfirmDialog } from '../../components/ui/Dialogs';
+import { InAppGradingPanel } from './InAppGradingPanel';
 
 export function GradingPage() {
   const qc = useQueryClient();
   const notify = useNotify();
   const roles = useAuthStore((s) => s.session?.roles ?? []);
 
+  const canInApp = hasPermission(roles, 'grading:in_app');
   const canExportImport = hasPermission(roles, 'grading:export_import');
   const canApprove = hasPermission(roles, 'grading:approve');
   const canReadEssayAdmin = hasPermission(roles, 'grading:read_essay_grades');
@@ -55,12 +53,20 @@ export function GradingPage() {
     }
   }, [exams, selectedExamId]);
 
-  const [activeTab, setActiveTab] = React.useState<'batches' | 'essay'>('batches');
+  const [activeTab, setActiveTab] = React.useState<'in_app' | 'batches' | 'essay'>(
+    canInApp ? 'in_app' : 'batches'
+  );
+
+  const progressQ = useQuery({
+    queryKey: keys.grading.progress(selectedExamId),
+    queryFn: () => api.getGradingProgress(selectedExamId),
+    enabled: Boolean(selectedExamId) && canInApp,
+  });
 
   const batchesQ = useQuery({
     queryKey: keys.grading.batches(selectedExamId),
     queryFn: () => api.getGradingBatches(selectedExamId),
-    enabled: Boolean(selectedExamId),
+    enabled: Boolean(selectedExamId) && activeTab === 'batches',
   });
 
   const detailQ = useQuery({
@@ -102,8 +108,7 @@ export function GradingPage() {
   const exportMut = useMutation({
     mutationFn: async () => {
       const { batch, rows } = await api.exportGrading(selectedExamId);
-      const bytes = buildGradingExportWorkbook(rows);
-      downloadUint8ArrayAsFile(bytes, `grading-${selectedExamId}-${batch.id}.xlsx`);
+      exportGradingFile(rows, `grading-${selectedExamId}-${batch.id}.xlsx`);
       return { batch, count: rows.length };
     },
     onSuccess: ({ batch, count }) => {
@@ -121,6 +126,9 @@ export function GradingPage() {
       setImportErrors([]);
       setImportFileName('');
       qc.invalidateQueries({ queryKey: keys.grading.batches(selectedExamId) });
+      qc.invalidateQueries({ queryKey: keys.grading.progress(selectedExamId) });
+      qc.invalidateQueries({ queryKey: keys.grading.essaysForGrading(selectedExamId, false) });
+      qc.invalidateQueries({ queryKey: keys.grading.essaysForGrading(selectedExamId, true) });
       qc.invalidateQueries({ queryKey: keys.grading.essayAnswers(selectedExamId) });
       notify.success('تم استيراد درجات الدفعة بنجاح');
     },
@@ -138,6 +146,9 @@ export function GradingPage() {
       setApproveConfirmOpen(false);
       qc.invalidateQueries({ queryKey: keys.exams.detail(selectedExamId) });
       qc.invalidateQueries({ queryKey: keys.grading.results(selectedExamId) });
+      qc.invalidateQueries({ queryKey: keys.grading.progress(selectedExamId) });
+      qc.invalidateQueries({ queryKey: keys.grading.essaysForGrading(selectedExamId, false) });
+      qc.invalidateQueries({ queryKey: keys.grading.essaysForGrading(selectedExamId, true) });
       qc.invalidateQueries({ queryKey: keys.dashboard.summary });
       notify.success('تم اعتماد النتائج النهائية وإتاحتها للطلاب');
     },
@@ -188,22 +199,36 @@ export function GradingPage() {
 
   const batches = batchesQ.data ?? [];
   const isApproved = detailQ.data?.isApproved ?? false;
+  const ungradedCount = progressQ.data?.ungraded ?? 0;
+  const approveBlockedByUngraded = Boolean(progressQ.data && ungradedCount > 0);
 
   return (
     <div className="space-y-6">
       <PageHeader
         title={ar.grading.title}
-        subtitle="تصدير واستيراد درجات الأسئلة المقالية بشكل مجهول الهوية واعتماد النتائج النهائية"
+        subtitle="التصحيح الفوري للأسئلة المقالية داخل النظام بشكل مجهول الهوية أو عبر ملفات Excel"
         actions={
           selectedExamId &&
           canApprove && (
-            <Button
-              disabled={isApproved}
-              onClick={() => setApproveConfirmOpen(true)}
-            >
-              <CheckCircle2 className="h-4 w-4" />
-              {isApproved ? 'النتائج معتمدة نهائيًا' : ar.grading.approveGrading}
-            </Button>
+            <div className="flex flex-col items-end gap-1">
+              <Button
+                disabled={isApproved || approveBlockedByUngraded}
+                title={
+                  approveBlockedByUngraded
+                    ? ar.grading.approveDisabledUngraded.replace('{count}', String(ungradedCount))
+                    : undefined
+                }
+                onClick={() => setApproveConfirmOpen(true)}
+              >
+                <CheckCircle2 className="h-4 w-4" />
+                {isApproved ? 'النتائج معتمدة نهائيًا' : ar.grading.approveGrading}
+              </Button>
+              {!isApproved && approveBlockedByUngraded && (
+                <span className="text-[11px] font-medium text-amber-700">
+                  {ar.grading.approveDisabledUngraded.replace('{count}', String(ungradedCount))}
+                </span>
+              )}
+            </div>
           )
         }
       />
@@ -240,30 +265,43 @@ export function GradingPage() {
           )}
         </div>
 
-        {canReadEssayAdmin && (
-          <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
+          {canInApp && (
+            <Button
+              variant={activeTab === 'in_app' ? 'primary' : 'secondary'}
+              size="sm"
+              onClick={() => setActiveTab('in_app')}
+            >
+              {ar.grading.inAppTab}
+            </Button>
+          )}
+          {canExportImport && (
             <Button
               variant={activeTab === 'batches' ? 'primary' : 'secondary'}
               size="sm"
               onClick={() => setActiveTab('batches')}
             >
-              دفعات التصحيح المجهولة
+              {ar.grading.excelTab}
             </Button>
+          )}
+          {canReadEssayAdmin && (
             <Button
               variant={activeTab === 'essay' ? 'primary' : 'secondary'}
               size="sm"
               onClick={() => setActiveTab('essay')}
             >
-              مراجعة الأسئلة المقالية
+              {ar.grading.essayReviewTab}
             </Button>
-          </div>
-        )}
+          )}
+        </div>
       </Surface>
 
       {examsQ.isLoading ? (
         <SkeletonRows rows={4} />
       ) : exams.length === 0 ? (
         <EmptyState title="لا توجد امتحانات منشورة متاحة للتصحيح" />
+      ) : activeTab === 'in_app' && selectedExamId ? (
+        <InAppGradingPanel examId={selectedExamId} isApproved={isApproved} />
       ) : activeTab === 'batches' ? (
         <div className="space-y-6">
           {canExportImport && (
@@ -379,17 +417,32 @@ export function GradingPage() {
                 )}
 
                 {importErrors.length > 0 && (
-                  <div className="rounded-lg border border-red-200 bg-red-50 p-3">
-                    <p className="mb-2 text-xs font-bold text-red-900">
-                      أخطاء في ملف الاستيراد ({importErrors.length}):
+                  <div className="space-y-2 rounded-lg border border-red-200 bg-red-50 p-3">
+                    <p className="text-xs font-bold text-red-900">
+                      أخطاء في ملف الاستيراد ({importErrors.length}): تم رفض جميع الصفوف (الاستيراد كليًا).
                     </p>
-                    <ul className="max-h-36 space-y-1 overflow-y-auto text-xs text-red-800">
-                      {importErrors.map((err, idx) => (
-                        <li key={idx}>
-                          صف {err.row} ({err.code}): {err.message ?? ar.errors.IMPORT_REJECTED}
-                        </li>
-                      ))}
-                    </ul>
+                    <div className="max-h-48 overflow-y-auto rounded border border-red-200 bg-white">
+                      <table className="w-full text-right text-xs">
+                        <thead className="border-b border-red-100 bg-red-50/70 text-red-900">
+                          <tr>
+                            <th className="px-2 py-1.5">رقم الصف</th>
+                            <th className="px-2 py-1.5">الرمز</th>
+                            <th className="px-2 py-1.5">الخطأ</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-red-100 text-red-800">
+                          {importErrors.map((err, idx) => (
+                            <tr key={`${err.row}-${err.code}-${idx}`}>
+                              <td className="px-2 py-1.5 font-mono tabular-nums">{err.row}</td>
+                              <td className="px-2 py-1.5 font-mono text-[11px]">{err.code}</td>
+                              <td className="px-2 py-1.5">
+                                {err.message ?? ar.errors.IMPORT_REJECTED}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
                   </div>
                 )}
               </Surface>
@@ -514,14 +567,19 @@ export function GradingPage() {
         onConfirm={() => approveMut.mutate()}
         onClose={() => setApproveConfirmOpen(false)}
       >
-        {detailQ.data && (
-          <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs space-y-1 text-slate-700">
-            <p>الامتحان: {detailQ.data.exam.title}</p>
-            <p className="tabular-nums">عدد الأسئلة: {detailQ.data.questions.length}</p>
-            <p className="tabular-nums">عدد الجلسات: {detailQ.data.sessions.length}</p>
-            <p className="tabular-nums">دفعات التصحيح: {batches.length}</p>
-          </div>
-        )}
+        <div className="space-y-2">
+          {detailQ.data && (
+            <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs space-y-1 text-slate-700">
+              <p>الامتحان: {detailQ.data.exam.title}</p>
+              <p className="tabular-nums">عدد الأسئلة: {detailQ.data.questions.length}</p>
+              <p className="tabular-nums">عدد الجلسات: {detailQ.data.sessions.length}</p>
+              <p className="tabular-nums">دفعات التصحيح: {batches.length}</p>
+            </div>
+          )}
+          <p className="rounded-lg border border-amber-200 bg-amber-50 p-2.5 text-xs font-semibold text-amber-900">
+            {ar.grading.approveIrreversibleNote}
+          </p>
+        </div>
       </ConfirmDialog>
 
       <ModalShell

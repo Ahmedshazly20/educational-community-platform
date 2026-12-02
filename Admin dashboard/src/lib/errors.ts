@@ -116,6 +116,9 @@ export function normalizeError(err: unknown): AppError {
       );
     }
     if (sqlState === '23503') {
+      if (/unit_id|lessons_unit/i.test(`${msg} ${pg.details ?? ''}`)) {
+        return new AppError('UNIT_HAS_LESSONS', ar.errors.UNIT_HAS_LESSONS, { rawCode: sqlState });
+      }
       return new AppError('FK_BLOCKED', ar.errors.FK_BLOCKED, { rawCode: sqlState });
     }
     if (sqlState === '23505') {

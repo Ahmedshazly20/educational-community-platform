@@ -19,6 +19,8 @@ export const keys = {
   content: {
     all: ['content'] as const,
     treeCounts: ['content', 'treeCounts'] as const,
+    units: (courseId?: string, termId?: string) =>
+      ['content', 'units', courseId ?? 'all', termId ?? 'all'] as const,
     lessons: (filters: Record<string, unknown>) => ['content', 'lessons', filters] as const,
     lessonDetail: (lessonId: string) => ['content', 'lesson', lessonId] as const,
   },
@@ -46,6 +48,9 @@ export const keys = {
     batches: (examId: string) => ['grading', 'batches', examId] as const,
     results: (examId: string) => ['grading', 'results', examId] as const,
     essayAnswers: (examId: string) => ['grading', 'essayAnswers', examId] as const,
+    essaysForGrading: (examId: string, onlyUngraded = false) =>
+      ['grading', 'essaysForGrading', examId, onlyUngraded] as const,
+    progress: (examId: string) => ['grading', 'progress', examId] as const,
   },
   announcements: {
     list: (filters: Record<string, unknown>) => ['announcements', 'list', filters] as const,

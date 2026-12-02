@@ -10,6 +10,7 @@ import {
   Edit3,
   Eye,
   FileText,
+  FolderOpen,
   HelpCircle,
   Link2,
   Plus,
@@ -19,12 +20,13 @@ import {
 import { ar } from '../../i18n/ar';
 import { api } from '../../data';
 import { keys } from '../../data/keys';
-import type { LessonStatus, LessonWithContext } from '../../data/types';
+import type { LessonStatus, LessonWithContext, Unit } from '../../data/types';
 import { queryClient } from '../../app/AppProviders';
 import { useNotify } from '../../hooks/useNotify';
 import { useAuthStore } from '../../stores/authStore';
 import { hasPermission } from '../../lib/permissions';
 import { formatCairoDate } from '../../lib/format';
+import { AppError } from '../../lib/errors';
 import { ConfirmDialog } from '../../components/ui/Dialogs';
 import {
   AudienceBanner,
@@ -32,6 +34,8 @@ import {
   CourseIcon,
   EmptyState,
   ErrorState,
+  FieldError,
+  ModalShell,
   PageHeader,
   SkeletonRows,
   StatusTag,
@@ -76,11 +80,21 @@ export function ContentBrowserPage() {
   const [globalSearchMode, setGlobalSearchMode] = React.useState(false);
 
   const [addModalOpen, setAddModalOpen] = React.useState(false);
+  const [addModalInitialUnitId, setAddModalInitialUnitId] = React.useState('');
   const [previewLessonId, setPreviewLessonId] = React.useState<string | null>(null);
   const [deleteDialog, setDeleteDialog] = React.useState<{
     lesson: LessonWithContext;
     progressCount: number;
   } | null>(null);
+
+  // Units state & dialogs
+  const [expandedUnits, setExpandedUnits] = React.useState<Record<string, boolean>>({});
+  const [unitlessOpen, setUnitlessOpen] = React.useState(true);
+  const [unitModal, setUnitModal] = React.useState<{ mode: 'create' | 'rename'; unit?: Unit } | null>(null);
+  const [unitTitleInput, setUnitTitleInput] = React.useState('');
+  const [unitFormErr, setUnitFormErr] = React.useState<string | null>(null);
+  const [deleteUnitConfirm, setDeleteUnitConfirm] = React.useState<Unit | null>(null);
+  const [unitDeleteBlocked, setUnitDeleteBlocked] = React.useState<{ unit: Unit; count: number } | null>(null);
 
   React.useEffect(() => {
     const t = setTimeout(() => setDebouncedSearch(searchInput), 300);
@@ -108,6 +122,12 @@ export function ContentBrowserPage() {
       }
     }
   }, [selectedCourseId, stagesQ.data, trackCoursesQ.data, tracksQ.data]);
+
+  const unitsQ = useQuery({
+    queryKey: keys.content.units(selectedCourseId || 'none', selectedTermId || 'none'),
+    queryFn: () => api.getUnits(selectedCourseId, selectedTermId),
+    enabled: !globalSearchMode && Boolean(selectedCourseId) && Boolean(selectedTermId),
+  });
 
   const workspaceLessonsQ = useQuery({
     queryKey: keys.content.lessons({
@@ -167,11 +187,101 @@ export function ContentBrowserPage() {
     onError: (e) => notify.error(e),
   });
 
+  const saveUnitMut = useMutation({
+    mutationFn: async () => {
+      if (!unitModal) return;
+      if (unitModal.mode === 'create') {
+        return api.createUnit({
+          course_id: selectedCourseId,
+          term_id: selectedTermId,
+          title: unitTitleInput.trim(),
+        });
+      }
+      if (unitModal.unit) {
+        return api.updateUnit(unitModal.unit.id, { title: unitTitleInput.trim() });
+      }
+    },
+    onSuccess: (saved) => {
+      void queryClient.invalidateQueries({ queryKey: keys.content.all });
+      if (saved) {
+        setExpandedUnits((p) => ({ ...p, [saved.id]: true }));
+      }
+      setUnitModal(null);
+      setUnitTitleInput('');
+      setUnitFormErr(null);
+      notify.success(unitModal?.mode === 'create' ? 'تمت إضافة الوحدة' : 'تم تعديل اسم الوحدة');
+    },
+    onError: (e) => notify.error(e),
+  });
+
+  const reorderUnitsMut = useMutation({
+    mutationFn: (
+      rows: Array<{ id: string; course_id: string; term_id: string; title: string; sort_order: number }>
+    ) => api.reorderUnits(rows),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: keys.content.all });
+      notify.success('تم حفظ ترتيب الوحدات');
+    },
+    onError: (e) => {
+      void queryClient.invalidateQueries({ queryKey: keys.content.all });
+      notify.error(e);
+    },
+  });
+
+  const deleteUnitMut = useMutation({
+    mutationFn: (unit: Unit) => api.deleteUnit(unit.id),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: keys.content.all });
+      setDeleteUnitConfirm(null);
+      notify.success('تم حذف الوحدة');
+    },
+    onError: (err, unit) => {
+      setDeleteUnitConfirm(null);
+      if (err instanceof AppError && (err.code === 'UNIT_HAS_LESSONS' || err.code === 'FK_BLOCKED')) {
+        const count = workspaceLessons.filter((l) => l.unit_id === unit.id).length;
+        setUnitDeleteBlocked({ unit, count: Math.max(count, 1) });
+      }
+      notify.error(err);
+    },
+  });
+
+  const moveLessonUnitMut = useMutation({
+    mutationFn: ({ lessonId, unitId }: { lessonId: string; unitId: string | null }) =>
+      api.moveLessonToUnit(lessonId, unitId),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: keys.content.all });
+      notify.success('تم نقل الدرس بنجاح');
+    },
+    onError: (e) => notify.error(e),
+  });
+
+  const vacateUnitLessonsMut = useMutation({
+    mutationFn: async (unit: Unit) => {
+      const res = await api.getLessons({
+        courseId: unit.course_id,
+        termId: unit.term_id,
+        pageSize: 200,
+      });
+      const unitLessons = res.items.filter((l) => l.unit_id === unit.id);
+      for (const les of unitLessons) {
+        await api.moveLessonToUnit(les.id, null);
+      }
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: keys.content.all });
+      setUnitDeleteBlocked(null);
+      setUnitlessOpen(true);
+      notify.success('تم نقل دروس الوحدة إلى «دروس بدون وحدة» — يمكنك حذف الوحدة الآن.');
+    },
+    onError: (e) => notify.error(e),
+  });
+
   const stages = stagesQ.data ?? [];
   const tracks = tracksQ.data ?? [];
   const courses = coursesQ.data ?? [];
   const trackCourses = trackCoursesQ.data ?? [];
   const terms = termsQ.data ?? [];
+  const units = unitsQ.data ?? [];
   const allLessonsForCounts = allLessonsForCountsQ.data?.items ?? [];
   const workspaceLessons = workspaceLessonsQ.data?.items ?? [];
 
@@ -218,6 +328,186 @@ export function ContentBrowserPage() {
     }
   };
 
+  const moveUnit = (idx: number, dir: -1 | 1) => {
+    const next = [...units];
+    const swap = idx + dir;
+    if (swap < 0 || swap >= next.length) return;
+    const a = next[idx];
+    const b = next[swap];
+    if (!a || !b) return;
+    next[idx] = b;
+    next[swap] = a;
+    reorderUnitsMut.mutate(
+      next.map((u, i) => ({
+        id: u.id,
+        course_id: u.course_id,
+        term_id: u.term_id,
+        title: u.title,
+        sort_order: i + 1,
+      }))
+    );
+  };
+
+  const openAddLessonModal = (unitId = '') => {
+    setAddModalInitialUnitId(unitId);
+    setAddModalOpen(true);
+  };
+
+  const renderLessonRow = (les: LessonWithContext, idx: number, listLen: number) => (
+    <tr key={les.id} className="hover:bg-slate-50/70">
+      <td className="px-3 py-3 font-mono tabular-nums text-xs text-slate-500">
+        {les.sort_order}
+      </td>
+      <td className="px-3 py-3">
+        <Link
+          to={`/content/lessons/${les.id}`}
+          className="font-semibold text-slate-900 hover:text-g700 hover:underline"
+        >
+          {les.title}
+        </Link>
+        {les.summary && (
+          <p className="mt-0.5 line-clamp-1 text-xs text-slate-500">{les.summary}</p>
+        )}
+      </td>
+      {globalSearchMode ? (
+        <td className="px-3 py-3 text-xs text-slate-600">
+          {les.course_name} · {les.term_name}
+          {les.unit_title ? ` · ${les.unit_title}` : ''}
+        </td>
+      ) : (
+        <td className="px-3 py-3">
+          <select
+            aria-label={`نقل ${les.title} إلى وحدة`}
+            value={les.unit_id ?? ''}
+            disabled={moveLessonUnitMut.isPending}
+            onChange={(e) =>
+              moveLessonUnitMut.mutate({
+                lessonId: les.id,
+                unitId: e.target.value || null,
+              })
+            }
+            className="max-w-[170px] rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-700"
+          >
+            <option value="">{ar.content.noUnitOption}</option>
+            {units.map((u) => (
+              <option key={u.id} value={u.id}>
+                {u.sort_order}. {u.title}
+              </option>
+            ))}
+          </select>
+        </td>
+      )}
+      <td className="px-3 py-3">
+        <StatusTag
+          tone={
+            les.status === 'published'
+              ? 'success'
+              : les.status === 'draft'
+              ? 'warning'
+              : 'neutral'
+          }
+          label={ar.content.lessonStatus[les.status]}
+        />
+      </td>
+      <td className="px-3 py-3">
+        <div className="flex items-center gap-2 text-xs text-slate-600 font-mono tabular-nums">
+          <span>{les.items_count}</span>
+          {les.item_types.includes('article') && <FileText className="h-3.5 w-3.5" />}
+          {les.item_types.includes('link') && <Link2 className="h-3.5 w-3.5" />}
+          {les.item_types.includes('quick_questions') && <HelpCircle className="h-3.5 w-3.5" />}
+        </div>
+      </td>
+      <td className="px-3 py-3 font-mono tabular-nums text-xs text-slate-500 whitespace-nowrap">
+        {formatCairoDate(les.updated_at)}
+      </td>
+      <td className="px-3 py-3">
+        <div className="flex items-center gap-1 whitespace-nowrap">
+          <Button
+            size="sm"
+            variant="secondary"
+            onClick={() => navigate(`/content/lessons/${les.id}`)}
+            aria-label={`تعديل ${les.title}`}
+          >
+            <Edit3 className="h-3.5 w-3.5" />
+            {ar.app.edit}
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => setPreviewLessonId(les.id)}
+            aria-label={`معاينة ${les.title}`}
+          >
+            <Eye className="h-3.5 w-3.5" />
+          </Button>
+          {les.status === 'draft' ? (
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => statusMut.mutate({ id: les.id, status: 'published' })}
+            >
+              نشر
+            </Button>
+          ) : les.status === 'published' ? (
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => statusMut.mutate({ id: les.id, status: 'draft' })}
+            >
+              إلغاء النشر
+            </Button>
+          ) : null}
+          {les.status !== 'archived' && (
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => statusMut.mutate({ id: les.id, status: 'archived' })}
+              aria-label={`أرشفة ${les.title}`}
+            >
+              <Archive className="h-3.5 w-3.5" />
+            </Button>
+          )}
+          {!globalSearchMode && !debouncedSearch && statusFilter === 'all' && (
+            <>
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={idx === 0 || reorderMut.isPending}
+                onClick={() => {
+                  const globalIdx = workspaceLessons.findIndex((x) => x.id === les.id);
+                  if (globalIdx > 0) moveLesson(globalIdx, -1);
+                }}
+                aria-label={`تحريك ${les.title} لأعلى`}
+              >
+                <ArrowUp className="h-3.5 w-3.5" />
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={idx === listLen - 1 || reorderMut.isPending}
+                onClick={() => {
+                  const globalIdx = workspaceLessons.findIndex((x) => x.id === les.id);
+                  if (globalIdx >= 0) moveLesson(globalIdx, 1);
+                }}
+                aria-label={`تحريك ${les.title} لأسفل`}
+              >
+                <ArrowDown className="h-3.5 w-3.5" />
+              </Button>
+            </>
+          )}
+          <Button
+            size="sm"
+            variant="ghost"
+            className="text-red-600 hover:bg-red-50 hover:text-red-700"
+            onClick={() => askDeleteLesson(les)}
+            aria-label={`حذف ${les.title}`}
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+          </Button>
+        </div>
+      </td>
+    </tr>
+  );
+
   if (stagesQ.isLoading || tracksQ.isLoading || coursesQ.isLoading) {
     return (
       <div>
@@ -258,9 +548,9 @@ export function ContentBrowserPage() {
     <div className="space-y-6">
       <PageHeader
         title={ar.content.title}
-        subtitle="إدارة الدروس وعناصرها (مقالات، روابط، أسئلة سريعة) على مستوى المادة والترم"
+        subtitle="إدارة الوحدات والدروس وعناصرها (مقالات، روابط، أسئلة سريعة) على مستوى المادة والترم"
         actions={
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <Button
               variant={globalSearchMode ? 'primary' : 'secondary'}
               size="sm"
@@ -269,7 +559,20 @@ export function ContentBrowserPage() {
               <Search className="h-4 w-4" />
               {globalSearchMode ? 'العودة للشجرة' : 'بحث شامل في الدروس'}
             </Button>
-            <Button onClick={() => setAddModalOpen(true)}>
+            {!globalSearchMode && selectedCourseId && selectedTermId && (
+              <Button
+                variant="secondary"
+                onClick={() => {
+                  setUnitModal({ mode: 'create' });
+                  setUnitTitleInput('');
+                  setUnitFormErr(null);
+                }}
+              >
+                <FolderOpen className="h-4 w-4" />
+                {ar.content.addUnit}
+              </Button>
+            )}
+            <Button onClick={() => openAddLessonModal('')}>
               <Plus className="h-4 w-4" />
               {ar.content.addLesson}
             </Button>
@@ -452,166 +755,261 @@ export function ContentBrowserPage() {
             </select>
           </Surface>
 
-          {workspaceLessonsQ.isLoading ? (
+          {workspaceLessonsQ.isLoading || (!globalSearchMode && unitsQ.isLoading) ? (
             <SkeletonRows rows={5} />
-          ) : workspaceLessonsQ.error ? (
-            <ErrorState error={workspaceLessonsQ.error} onRetry={() => workspaceLessonsQ.refetch()} />
-          ) : workspaceLessons.length === 0 ? (
+          ) : workspaceLessonsQ.error || (!globalSearchMode && unitsQ.error) ? (
+            <ErrorState
+              error={workspaceLessonsQ.error || unitsQ.error}
+              onRetry={() => {
+                void workspaceLessonsQ.refetch();
+                if (!globalSearchMode) void unitsQ.refetch();
+              }}
+            />
+          ) : globalSearchMode ? (
+            workspaceLessons.length === 0 ? (
+              <EmptyState
+                title={ar.content.noLessonsEmpty}
+                action={
+                  <Button onClick={() => openAddLessonModal('')}>
+                    <Plus className="h-4 w-4" />
+                    {ar.content.addFirstLesson}
+                  </Button>
+                }
+              />
+            ) : (
+              <div className="overflow-hidden rounded-xl border border-slate-200 bg-white">
+                <div className="overflow-x-auto">
+                  <table className="w-full border-collapse text-right text-sm">
+                    <thead className="border-b border-slate-200 bg-slate-50 text-xs text-slate-600">
+                      <tr>
+                        <th className="px-3 py-3">#</th>
+                        <th className="px-3 py-3">الدرس</th>
+                        <th className="px-3 py-3">المادة / الترم / الوحدة</th>
+                        <th className="px-3 py-3">{ar.app.status}</th>
+                        <th className="px-3 py-3">العناصر</th>
+                        <th className="px-3 py-3">{ar.app.updatedAt}</th>
+                        <th className="px-3 py-3">{ar.app.actions}</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {workspaceLessons.map((les, idx) =>
+                        renderLessonRow(les, idx, workspaceLessons.length)
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )
+          ) : units.length === 0 && workspaceLessons.length === 0 ? (
             <EmptyState
               title={ar.content.noLessonsEmpty}
               action={
-                <Button onClick={() => setAddModalOpen(true)}>
-                  <Plus className="h-4 w-4" />
-                  {ar.content.addFirstLesson}
-                </Button>
+                <div className="flex flex-wrap justify-center gap-2">
+                  <Button
+                    variant="secondary"
+                    onClick={() => {
+                      setUnitModal({ mode: 'create' });
+                      setUnitTitleInput('');
+                      setUnitFormErr(null);
+                    }}
+                  >
+                    <FolderOpen className="h-4 w-4" />
+                    {ar.content.addUnit}
+                  </Button>
+                  <Button onClick={() => openAddLessonModal('')}>
+                    <Plus className="h-4 w-4" />
+                    {ar.content.addFirstLesson}
+                  </Button>
+                </div>
               }
             />
           ) : (
-            <div className="overflow-hidden rounded-xl border border-slate-200 bg-white">
-              <div className="overflow-x-auto">
-                <table className="w-full border-collapse text-right text-sm">
-                  <thead className="border-b border-slate-200 bg-slate-50 text-xs text-slate-600">
-                    <tr>
-                      <th className="px-3 py-3">#</th>
-                      <th className="px-3 py-3">الدرس</th>
-                      {globalSearchMode && <th className="px-3 py-3">المادة / الترم</th>}
-                      <th className="px-3 py-3">{ar.app.status}</th>
-                      <th className="px-3 py-3">العناصر</th>
-                      <th className="px-3 py-3">{ar.app.updatedAt}</th>
-                      <th className="px-3 py-3">{ar.app.actions}</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {workspaceLessons.map((les, idx) => (
-                      <tr key={les.id} className="hover:bg-slate-50/70">
-                        <td className="px-3 py-3 font-mono tabular-nums text-xs text-slate-500">
-                          {les.sort_order}
-                        </td>
-                        <td className="px-3 py-3">
-                          <Link
-                            to={`/content/lessons/${les.id}`}
-                            className="font-semibold text-slate-900 hover:text-g700 hover:underline"
-                          >
-                            {les.title}
-                          </Link>
-                          {les.summary && (
-                            <p className="mt-0.5 line-clamp-1 text-xs text-slate-500">{les.summary}</p>
-                          )}
-                        </td>
-                        {globalSearchMode && (
-                          <td className="px-3 py-3 text-xs text-slate-600">
-                            {les.course_name} · {les.term_name}
-                          </td>
+            <div className="space-y-4">
+              {units.map((unit, uIdx) => {
+                const unitLessons = workspaceLessons.filter((l) => l.unit_id === unit.id);
+                const isOpen = expandedUnits[unit.id] ?? true;
+
+                return (
+                  <div
+                    key={unit.id}
+                    className="overflow-hidden rounded-xl border border-slate-200 bg-white"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-4 py-3">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExpandedUnits((p) => ({ ...p, [unit.id]: !isOpen }))
+                        }
+                        className="flex items-center gap-2 text-right font-bold text-slate-900 cursor-pointer"
+                      >
+                        {isOpen ? (
+                          <ChevronDown className="h-4 w-4 text-slate-600" />
+                        ) : (
+                          <ChevronLeft className="h-4 w-4 text-slate-600" />
                         )}
-                        <td className="px-3 py-3">
-                          <StatusTag
-                            tone={
-                              les.status === 'published'
-                                ? 'success'
-                                : les.status === 'draft'
-                                ? 'warning'
-                                : 'neutral'
+                        <span className="rounded bg-g100 px-2 py-0.5 font-mono text-xs font-bold text-g800">
+                          {unit.sort_order}
+                        </span>
+                        <span>{unit.title}</span>
+                        <span className="text-xs font-medium text-slate-500">
+                          ({unitLessons.length} درس)
+                        </span>
+                      </button>
+
+                      <div className="flex flex-wrap items-center gap-1">
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          onClick={() => openAddLessonModal(unit.id)}
+                        >
+                          <Plus className="h-3.5 w-3.5" />
+                          {ar.content.addLessonInUnit}
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          aria-label={`تعديل اسم ${unit.title}`}
+                          onClick={() => {
+                            setUnitModal({ mode: 'rename', unit });
+                            setUnitTitleInput(unit.title);
+                            setUnitFormErr(null);
+                          }}
+                        >
+                          <Edit3 className="h-3.5 w-3.5" />
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          disabled={uIdx === 0 || reorderUnitsMut.isPending}
+                          aria-label={`تحريك وحدة ${unit.title} لأعلى`}
+                          onClick={() => moveUnit(uIdx, -1)}
+                        >
+                          <ArrowUp className="h-3.5 w-3.5" />
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          disabled={uIdx === units.length - 1 || reorderUnitsMut.isPending}
+                          aria-label={`تحريك وحدة ${unit.title} لأسفل`}
+                          onClick={() => moveUnit(uIdx, 1)}
+                        >
+                          <ArrowDown className="h-3.5 w-3.5" />
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="text-red-600 hover:bg-red-50 hover:text-red-700"
+                          aria-label={`حذف وحدة ${unit.title}`}
+                          onClick={() => {
+                            if (unitLessons.length > 0) {
+                              setUnitDeleteBlocked({ unit, count: unitLessons.length });
+                            } else {
+                              setDeleteUnitConfirm(unit);
                             }
-                            label={ar.content.lessonStatus[les.status]}
-                          />
-                        </td>
-                        <td className="px-3 py-3">
-                          <div className="flex items-center gap-2 text-xs text-slate-600 font-mono tabular-nums">
-                            <span>{les.items_count}</span>
-                            {les.item_types.includes('article') && <FileText className="h-3.5 w-3.5" />}
-                            {les.item_types.includes('link') && <Link2 className="h-3.5 w-3.5" />}
-                            {les.item_types.includes('quick_questions') && (
-                              <HelpCircle className="h-3.5 w-3.5" />
-                            )}
-                          </div>
-                        </td>
-                        <td className="px-3 py-3 font-mono tabular-nums text-xs text-slate-500 whitespace-nowrap">
-                          {formatCairoDate(les.updated_at)}
-                        </td>
-                        <td className="px-3 py-3">
-                          <div className="flex items-center gap-1 whitespace-nowrap">
+                          }}
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </Button>
+                      </div>
+                    </div>
+
+                    {isOpen && (
+                      <div className="overflow-x-auto">
+                        {unitLessons.length === 0 ? (
+                          <div className="flex items-center justify-between px-4 py-4 text-xs text-slate-500">
+                            <span>لا توجد دروس داخل هذه الوحدة بعد.</span>
                             <Button
                               size="sm"
                               variant="secondary"
-                              onClick={() => navigate(`/content/lessons/${les.id}`)}
-                              aria-label={`تعديل ${les.title}`}
+                              onClick={() => openAddLessonModal(unit.id)}
                             >
-                              <Edit3 className="h-3.5 w-3.5" />
-                              {ar.app.edit}
-                            </Button>
-                            <Button
-                              size="sm"
-                              variant="ghost"
-                              onClick={() => setPreviewLessonId(les.id)}
-                              aria-label={`معاينة ${les.title}`}
-                            >
-                              <Eye className="h-3.5 w-3.5" />
-                            </Button>
-                            {les.status === 'draft' ? (
-                              <Button
-                                size="sm"
-                                variant="secondary"
-                                onClick={() => statusMut.mutate({ id: les.id, status: 'published' })}
-                              >
-                                نشر
-                              </Button>
-                            ) : les.status === 'published' ? (
-                              <Button
-                                size="sm"
-                                variant="ghost"
-                                onClick={() => statusMut.mutate({ id: les.id, status: 'draft' })}
-                              >
-                                إلغاء النشر
-                              </Button>
-                            ) : null}
-                            {les.status !== 'archived' && (
-                              <Button
-                                size="sm"
-                                variant="ghost"
-                                onClick={() => statusMut.mutate({ id: les.id, status: 'archived' })}
-                                aria-label={`أرشفة ${les.title}`}
-                              >
-                                <Archive className="h-3.5 w-3.5" />
-                              </Button>
-                            )}
-                            {!globalSearchMode && !debouncedSearch && statusFilter === 'all' && (
-                              <>
-                                <Button
-                                  size="sm"
-                                  variant="ghost"
-                                  disabled={idx === 0 || reorderMut.isPending}
-                                  onClick={() => moveLesson(idx, -1)}
-                                  aria-label={`تحريك ${les.title} لأعلى`}
-                                >
-                                  <ArrowUp className="h-3.5 w-3.5" />
-                                </Button>
-                                <Button
-                                  size="sm"
-                                  variant="ghost"
-                                  disabled={idx === workspaceLessons.length - 1 || reorderMut.isPending}
-                                  onClick={() => moveLesson(idx, 1)}
-                                  aria-label={`تحريك ${les.title} لأسفل`}
-                                >
-                                  <ArrowDown className="h-3.5 w-3.5" />
-                                </Button>
-                              </>
-                            )}
-                            <Button
-                              size="sm"
-                              variant="ghost"
-                              className="text-red-600 hover:bg-red-50 hover:text-red-700"
-                              onClick={() => askDeleteLesson(les)}
-                              aria-label={`حذف ${les.title}`}
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
+                              <Plus className="h-3.5 w-3.5" />
+                              {ar.content.addLessonInUnit}
                             </Button>
                           </div>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+                        ) : (
+                          <table className="w-full border-collapse text-right text-sm">
+                            <thead className="border-b border-slate-200 bg-slate-50/70 text-xs text-slate-600">
+                              <tr>
+                                <th className="px-3 py-2.5">#</th>
+                                <th className="px-3 py-2.5">الدرس</th>
+                                <th className="px-3 py-2.5">{ar.content.unitLabel}</th>
+                                <th className="px-3 py-2.5">{ar.app.status}</th>
+                                <th className="px-3 py-2.5">العناصر</th>
+                                <th className="px-3 py-2.5">{ar.app.updatedAt}</th>
+                                <th className="px-3 py-2.5">{ar.app.actions}</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100">
+                              {unitLessons.map((les, idx) =>
+                                renderLessonRow(les, idx, unitLessons.length)
+                              )}
+                            </tbody>
+                          </table>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+
+              {(() => {
+                const unitlessLessons = workspaceLessons.filter((l) => !l.unit_id);
+                if (unitlessLessons.length === 0 && units.length > 0) return null;
+                return (
+                  <div className="overflow-hidden rounded-xl border border-slate-200 bg-white">
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-4 py-3">
+                      <button
+                        type="button"
+                        onClick={() => setUnitlessOpen((o) => !o)}
+                        className="flex items-center gap-2 text-right font-bold text-slate-800 cursor-pointer"
+                      >
+                        {unitlessOpen ? (
+                          <ChevronDown className="h-4 w-4 text-slate-600" />
+                        ) : (
+                          <ChevronLeft className="h-4 w-4 text-slate-600" />
+                        )}
+                        <span>{ar.content.lessonsWithoutUnit}</span>
+                        <span className="text-xs font-medium text-slate-500">
+                          ({unitlessLessons.length} درس)
+                        </span>
+                      </button>
+
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        onClick={() => openAddLessonModal('')}
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                        {ar.content.addLesson}
+                      </Button>
+                    </div>
+
+                    {unitlessOpen && (
+                      <div className="overflow-x-auto">
+                        <table className="w-full border-collapse text-right text-sm">
+                          <thead className="border-b border-slate-200 bg-slate-50/70 text-xs text-slate-600">
+                            <tr>
+                              <th className="px-3 py-2.5">#</th>
+                              <th className="px-3 py-2.5">الدرس</th>
+                              <th className="px-3 py-2.5">{ar.content.unitLabel}</th>
+                              <th className="px-3 py-2.5">{ar.app.status}</th>
+                              <th className="px-3 py-2.5">العناصر</th>
+                              <th className="px-3 py-2.5">{ar.app.updatedAt}</th>
+                              <th className="px-3 py-2.5">{ar.app.actions}</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100">
+                            {unitlessLessons.map((les, idx) =>
+                              renderLessonRow(les, idx, unitlessLessons.length)
+                            )}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
             </div>
           )}
         </div>
@@ -619,12 +1017,110 @@ export function ContentBrowserPage() {
 
       <AddLessonModal
         open={addModalOpen}
-        onClose={() => setAddModalOpen(false)}
+        onClose={() => {
+          setAddModalOpen(false);
+          setAddModalInitialUnitId('');
+        }}
         initialStageId={selectedStageId}
         initialTrackId={selectedTrackId}
         initialCourseId={selectedCourseId}
         initialTermId={selectedTermId}
+        initialUnitId={addModalInitialUnitId}
       />
+
+      {/* Create / Rename Unit Modal */}
+      <ModalShell
+        open={Boolean(unitModal)}
+        title={unitModal?.mode === 'rename' ? 'تعديل اسم الوحدة' : ar.content.addUnit}
+        onClose={() => {
+          setUnitModal(null);
+          setUnitFormErr(null);
+        }}
+        maxWidth="max-w-md"
+      >
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (unitTitleInput.trim().length < 2 || unitTitleInput.trim().length > 200) {
+              setUnitFormErr('عنوان الوحدة يجب أن يكون بين 2 و 200 حرف.');
+              return;
+            }
+            setUnitFormErr(null);
+            saveUnitMut.mutate();
+          }}
+          className="space-y-4"
+        >
+          <div>
+            <label htmlFor="unit-title-input" className="mb-1 block text-sm font-medium text-slate-700">
+              {ar.content.unitName} *
+            </label>
+            <input
+              id="unit-title-input"
+              required
+              minLength={2}
+              maxLength={200}
+              value={unitTitleInput}
+              onChange={(e) => setUnitTitleInput(e.target.value)}
+              placeholder="مثال: الوحدة الثالثة: الحث الكهرومغناطيسي"
+              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+            />
+          </div>
+          {unitFormErr && <FieldError message={unitFormErr} />}
+          <div className="flex justify-end gap-2">
+            <Button
+              type="button"
+              variant="secondary"
+              onClick={() => {
+                setUnitModal(null);
+                setUnitFormErr(null);
+              }}
+            >
+              {ar.app.cancel}
+            </Button>
+            <Button type="submit" loading={saveUnitMut.isPending}>
+              {ar.app.save}
+            </Button>
+          </div>
+        </form>
+      </ModalShell>
+
+      <ConfirmDialog
+        open={Boolean(deleteUnitConfirm)}
+        title={`حذف الوحدة: ${deleteUnitConfirm?.title ?? ''}`}
+        message="هل أنت متأكد من حذف هذه الوحدة؟"
+        danger
+        loading={deleteUnitMut.isPending}
+        onConfirm={() => deleteUnitConfirm && deleteUnitMut.mutate(deleteUnitConfirm)}
+        onClose={() => setDeleteUnitConfirm(null)}
+      />
+
+      {/* Delete Unit Blocked by Lessons Dialog */}
+      <ModalShell
+        open={Boolean(unitDeleteBlocked)}
+        title={ar.content.moveLessonsFirst}
+        onClose={() => setUnitDeleteBlocked(null)}
+        maxWidth="max-w-md"
+      >
+        {unitDeleteBlocked && (
+          <div className="space-y-4 text-sm text-slate-700">
+            <p className="rounded-lg border border-red-200 bg-red-50 p-3 text-red-900">
+              {ar.content.unitDeleteHasLessons} ({unitDeleteBlocked.count} درس في «
+              {unitDeleteBlocked.unit.title}»).
+            </p>
+            <div className="flex flex-wrap justify-end gap-2">
+              <Button variant="secondary" onClick={() => setUnitDeleteBlocked(null)}>
+                {ar.app.close}
+              </Button>
+              <Button
+                loading={vacateUnitLessonsMut.isPending}
+                onClick={() => vacateUnitLessonsMut.mutate(unitDeleteBlocked.unit)}
+              >
+                نقل جميع الدروس إلى «دروس بدون وحدة»
+              </Button>
+            </div>
+          </div>
+        )}
+      </ModalShell>
 
       {previewDetailQ.data && (
         <LessonPreviewModal

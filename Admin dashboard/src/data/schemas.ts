@@ -55,11 +55,18 @@ export const allowedDomainSchema = z.object({
   is_active: z.boolean(),
 });
 
+export const unitSchema = z.object({
+  course_id: z.string().min(1, 'المادة مطلوبة'),
+  term_id: z.string().min(1, 'الترم مطلوب'),
+  title: z.string().trim().min(2, 'عنوان الوحدة من 2 إلى 200 حرف').max(200),
+});
+
 export const lessonCreateSchema = z.object({
   stage_id: z.string().min(1, 'الصف الدراسي مطلوب'),
   track_id: z.string().min(1, 'المسار / الشعبة مطلوب'),
   course_id: z.string().min(1, 'المادة مطلوبة'),
   term_id: z.string().min(1, 'الترم مطلوب'),
+  unit_id: z.string().nullable().optional(),
   title: z.string().trim().min(2, 'العنوان من 2 إلى 200 حرف').max(200),
   summary: z.string().trim().max(1000, 'الملخص بحد أقصى 1000 حرف').optional(),
 });
@@ -67,6 +74,7 @@ export const lessonCreateSchema = z.object({
 export const lessonUpdateMetaSchema = z.object({
   title: z.string().trim().min(2, 'العنوان من 2 إلى 200 حرف').max(200),
   summary: z.string().trim().max(1000, 'الملخص بحد أقصى 1000 حرف').nullable(),
+  unit_id: z.string().nullable().optional(),
 });
 
 export const lessonItemBaseSchema = z.object({
@@ -122,6 +130,10 @@ export const examBasicsSchema = z.object({
 export const adjustEssayGradeSchema = z.object({
   score: z.number().min(0, 'الدرجة لا تكون سالبة'),
   reason: z.string().trim().min(3, 'سبب التعديل 3 أحرف على الأقل').max(500),
+});
+
+export const gradeEssaySchema = z.object({
+  score: z.number().finite('قيمة الدرجة غير صالحة').min(0, 'الدرجة لا تكون سالبة'),
 });
 
 export const yearEndRegisterSchema = z.object({

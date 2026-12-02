@@ -23,6 +23,7 @@ import type {
   DashboardSummary,
   DeviceSession,
   EssayAnswerAdminRow,
+  EssayGradingRow,
   Exam,
   ExamAttempt,
   ExamQuestion,
@@ -33,6 +34,7 @@ import type {
   GradeImportRow,
   GradingBatch,
   GradingExportRow,
+  GradingProgress,
   ImportErrorDetail,
   Lesson,
   LessonItem,
@@ -55,6 +57,7 @@ import type {
   Term,
   Track,
   TrackCourse,
+  Unit,
   YearEndReport,
 } from '../types';
 import { AppError } from '../../lib/errors';
@@ -129,6 +132,14 @@ export class MockAdminApi implements AdminApi {
   private requirePerm(perm: Permission): AuthSessionState {
     const sess = this.requireAuth();
     if (!hasPermission(sess.roles, perm)) {
+      throw new AppError('NOT_ALLOWED');
+    }
+    return sess;
+  }
+
+  private requireAnyPerm(perms: ReadonlyArray<Permission>): AuthSessionState {
+    const sess = this.requireAuth();
+    if (!perms.some((p) => hasPermission(sess.roles, p))) {
       throw new AppError('NOT_ALLOWED');
     }
     return sess;
@@ -252,6 +263,7 @@ export class MockAdminApi implements AdminApi {
   private buildLessonWithContext(l: Lesson): LessonWithContext {
     const course = this.db.courses.find((c) => c.id === l.course_id);
     const term = this.db.terms.find((t) => t.id === l.term_id);
+    const unit = l.unit_id ? this.db.units.find((u) => u.id === l.unit_id) : undefined;
     const linkedTracks = this.db.trackCourses
       .filter((tc) => tc.course_id === l.course_id)
       .map((tc) => {
@@ -265,6 +277,7 @@ export class MockAdminApi implements AdminApi {
     const items = this.db.lessonItems.filter((i) => i.lesson_id === l.id);
     return {
       ...l,
+      unit_title: unit ? unit.title : null,
       course_name: course?.name_ar ?? '—',
       term_name: term?.name_ar ?? '—',
       tracks: linkedTracks,
@@ -882,6 +895,82 @@ export class MockAdminApi implements AdminApi {
     this.db.allowedDomains = this.db.allowedDomains.filter((d) => d.id !== id);
   }
 
+  // ---- Units ----
+  async getUnits(courseId: string, termId: string): Promise<Unit[]> {
+    this.requirePerm('content:read');
+    return this.db.units
+      .filter((u) => u.course_id === courseId && u.term_id === termId)
+      .sort((a, b) => a.sort_order - b.sort_order)
+      .map((u) => ({ ...u }));
+  }
+
+  async createUnit(input: { course_id: string; term_id: string; title: string }): Promise<Unit> {
+    const actor = this.requirePerm('content:write');
+    const cleanTitle = input.title.trim();
+    if (cleanTitle.length < 2 || cleanTitle.length > 200) {
+      throw new AppError('CHECK_FAILED', 'عنوان الوحدة يجب أن يكون بين 2 و 200 حرف.');
+    }
+    const existingOrders = this.db.units
+      .filter((u) => u.course_id === input.course_id && u.term_id === input.term_id)
+      .map((u) => u.sort_order);
+    const nextOrder = (existingOrders.length > 0 ? Math.max(...existingOrders) : 0) + 1;
+    const now = new Date().toISOString();
+    const row: Unit = {
+      id: uid('unit'),
+      course_id: input.course_id,
+      term_id: input.term_id,
+      title: cleanTitle,
+      sort_order: nextOrder,
+      created_by: actor.userId,
+      created_at: now,
+      updated_at: now,
+    };
+    this.db.units.push(row);
+    return { ...row };
+  }
+
+  async updateUnit(unitId: string, input: { title: string }): Promise<Unit> {
+    this.requirePerm('content:write');
+    const unit = this.db.units.find((u) => u.id === unitId);
+    if (!unit) throw new AppError('UNKNOWN', 'الوحدة غير موجودة.');
+    const cleanTitle = input.title.trim();
+    if (cleanTitle.length < 2 || cleanTitle.length > 200) {
+      throw new AppError('CHECK_FAILED', 'عنوان الوحدة يجب أن يكون بين 2 و 200 حرف.');
+    }
+    unit.title = cleanTitle;
+    unit.updated_at = new Date().toISOString();
+    return { ...unit };
+  }
+
+  async reorderUnits(
+    rows: Array<{ id: string; course_id: string; term_id: string; title: string; sort_order: number }>
+  ): Promise<void> {
+    this.requirePerm('content:write');
+    const orders = new Set(rows.map((r) => `${r.course_id}::${r.term_id}::${r.sort_order}`));
+    if (orders.size !== rows.length) {
+      throw new AppError('REORDER_FAILED');
+    }
+    const now = new Date().toISOString();
+    for (const r of rows) {
+      const target = this.db.units.find((u) => u.id === r.id);
+      if (target) {
+        target.sort_order = r.sort_order;
+        target.updated_at = now;
+      }
+    }
+  }
+
+  async deleteUnit(unitId: string): Promise<void> {
+    this.requirePerm('content:write');
+    const lessonCount = this.db.lessons.filter((l) => l.unit_id === unitId).length;
+    if (lessonCount > 0) {
+      throw new AppError('UNIT_HAS_LESSONS', undefined, {
+        blockingDependencies: [{ label: 'درس', count: lessonCount }],
+      });
+    }
+    this.db.units = this.db.units.filter((u) => u.id !== unitId);
+  }
+
   // ---- Content Management ----
   async getLessons(filter: LessonsFilter): Promise<PaginatedResult<LessonWithContext>> {
     this.requirePerm('content:read');
@@ -946,13 +1035,28 @@ export class MockAdminApi implements AdminApi {
     return { lesson: { ...lesson }, course, term, tracks, items };
   }
 
+  private assertUnitBelongsToCourseTerm(unitId: string | null | undefined, courseId: string, termId: string): string | null {
+    if (!unitId) return null;
+    const unit = this.db.units.find((u) => u.id === unitId);
+    if (!unit || unit.course_id !== courseId || unit.term_id !== termId) {
+      throw new AppError('UNIT_MISMATCH');
+    }
+    return unit.id;
+  }
+
   async createLesson(input: {
     course_id: string;
     term_id: string;
+    unit_id?: string | null;
     title: string;
     summary: string | null;
   }): Promise<Lesson> {
     this.requirePerm('content:write');
+    const verifiedUnitId = this.assertUnitBelongsToCourseTerm(
+      input.unit_id,
+      input.course_id,
+      input.term_id
+    );
     const existingOrders = this.db.lessons
       .filter((l) => l.course_id === input.course_id && l.term_id === input.term_id)
       .map((l) => l.sort_order);
@@ -962,6 +1066,7 @@ export class MockAdminApi implements AdminApi {
       id: uid('lesson'),
       course_id: input.course_id,
       term_id: input.term_id,
+      unit_id: verifiedUnitId,
       title: input.title.trim(),
       summary: input.summary?.trim() || null,
       sort_order: nextOrder,
@@ -976,13 +1081,29 @@ export class MockAdminApi implements AdminApi {
 
   async updateLessonMeta(
     lessonId: string,
-    input: { title: string; summary: string | null }
+    input: { title: string; summary: string | null; unit_id?: string | null }
   ): Promise<Lesson> {
     this.requirePerm('content:write');
     const lesson = this.db.lessons.find((l) => l.id === lessonId);
     if (!lesson) throw new AppError('UNKNOWN');
+    if (input.unit_id !== undefined) {
+      lesson.unit_id = this.assertUnitBelongsToCourseTerm(
+        input.unit_id,
+        lesson.course_id,
+        lesson.term_id
+      );
+    }
     lesson.title = input.title.trim();
     lesson.summary = input.summary?.trim() || null;
+    lesson.updated_at = new Date().toISOString();
+    return { ...lesson };
+  }
+
+  async moveLessonToUnit(lessonId: string, unitId: string | null): Promise<Lesson> {
+    this.requirePerm('content:write');
+    const lesson = this.db.lessons.find((l) => l.id === lessonId);
+    if (!lesson) throw new AppError('UNKNOWN');
+    lesson.unit_id = this.assertUnitBelongsToCourseTerm(unitId, lesson.course_id, lesson.term_id);
     lesson.updated_at = new Date().toISOString();
     return { ...lesson };
   }
@@ -1696,7 +1817,13 @@ export class MockAdminApi implements AdminApi {
   }
 
   async getExams(filter?: { courseId?: string; termId?: string; status?: string }): Promise<Exam[]> {
-    this.requirePerm('exams:read');
+    this.requireAnyPerm([
+      'exams:read',
+      'grading:in_app',
+      'grading:export_import',
+      'grading:read_batches',
+      'results:read',
+    ]);
     return this.db.exams.filter((e) => {
       if (filter?.courseId && e.course_id !== filter.courseId) return false;
       if (filter?.termId && e.term_id !== filter.termId) return false;
@@ -1706,7 +1833,13 @@ export class MockAdminApi implements AdminApi {
   }
 
   async getExamDetail(examId: string): Promise<ExamDetailData> {
-    this.requirePerm('exams:read');
+    this.requireAnyPerm([
+      'exams:read',
+      'grading:in_app',
+      'grading:export_import',
+      'grading:read_batches',
+      'results:read',
+    ]);
     const exam = this.db.exams.find((e) => e.id === examId);
     if (!exam) throw new AppError('UNKNOWN', 'الامتحان غير موجود.');
     const course = this.db.courses.find((c) => c.id === exam.course_id);
@@ -2078,6 +2211,85 @@ export class MockAdminApi implements AdminApi {
   }
 
   // ---- Grading & Results ----
+  async listEssaysForGrading(examId: string, onlyUngraded = false): Promise<EssayGradingRow[]> {
+    this.requirePerm('grading:in_app');
+    if (!this.db.exams.some((e) => e.id === examId)) {
+      throw new AppError('EXAM_NOT_FOUND');
+    }
+    const sessions = this.db.examSessions.filter((s) => s.exam_id === examId);
+    const now = Date.now();
+    if (sessions.length === 0 || sessions.some((s) => new Date(s.ends_at).getTime() > now)) {
+      throw new AppError('SESSIONS_NOT_ENDED');
+    }
+
+    return this.db.essayAnswers
+      .filter((e) => e.exam_id === examId && (!onlyUngraded || e.score === null))
+      .map((e) => {
+        const q = this.db.examQuestions.find((x) => x.id === e.question_id);
+        return {
+          answer_id: e.answer_id,
+          answer_code: e.answer_code,
+          question_position: q?.position ?? 0,
+          question_text: (q?.prompt_html ?? '').replace(/<[^>]+>/g, ''),
+          answer_text: e.answer_text,
+          max_points: q?.points ?? 0,
+          score: e.score,
+        };
+      })
+      .sort((a, b) =>
+        a.question_position !== b.question_position
+          ? a.question_position - b.question_position
+          : a.answer_code.localeCompare(b.answer_code)
+      );
+  }
+
+  async gradeEssay(answerId: string, score: number): Promise<void> {
+    const actor = this.requirePerm('grading:in_app');
+    const ans = this.db.essayAnswers.find((e) => e.answer_id === answerId);
+    if (!ans) throw new AppError('ANSWER_NOT_FOUND');
+
+    if (this.db.examResults.some((r) => r.exam_id === ans.exam_id)) {
+      throw new AppError('ALREADY_APPROVED');
+    }
+
+    const sessions = this.db.examSessions.filter((s) => s.exam_id === ans.exam_id);
+    const now = Date.now();
+    if (sessions.length === 0 || sessions.some((s) => new Date(s.ends_at).getTime() > now)) {
+      throw new AppError('SESSIONS_NOT_ENDED');
+    }
+
+    const q = this.db.examQuestions.find((x) => x.id === ans.question_id);
+    if (!q) throw new AppError('ANSWER_NOT_FOUND');
+
+    if (!Number.isFinite(score) || score < 0) {
+      throw new AppError('INVALID_SCORE');
+    }
+    if (score > q.points) {
+      throw new AppError('SCORE_ABOVE_MAX');
+    }
+
+    const prevScore = ans.score;
+    ans.score = score;
+    this.writeAudit(actor, 'grade_essay', 'essay_grade', answerId, {
+      prev_score: prevScore,
+      new_score: score,
+    });
+  }
+
+  async getGradingProgress(examId: string): Promise<GradingProgress> {
+    this.requirePerm('grading:in_app');
+    if (!this.db.exams.some((e) => e.id === examId)) {
+      throw new AppError('EXAM_NOT_FOUND');
+    }
+    const essays = this.db.essayAnswers.filter((e) => e.exam_id === examId);
+    const graded = essays.filter((e) => e.score !== null).length;
+    return {
+      total_essays: essays.length,
+      graded,
+      ungraded: essays.length - graded,
+    };
+  }
+
   async getGradingBatches(examId: string): Promise<GradingBatch[]> {
     this.requirePerm('grading:read_batches');
     return this.db.gradingBatches
@@ -2109,6 +2321,9 @@ export class MockAdminApi implements AdminApi {
     });
 
     const essays = this.db.essayAnswers.filter((e) => e.exam_id === examId);
+    if (essays.length === 0) {
+      throw new AppError('EXPORT_NO_ESSAYS');
+    }
     const rows: GradingExportRow[] = essays.map((e) => {
       const q = this.db.examQuestions.find((x) => x.id === e.question_id);
       return {

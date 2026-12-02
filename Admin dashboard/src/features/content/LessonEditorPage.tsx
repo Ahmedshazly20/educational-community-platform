@@ -57,8 +57,17 @@ export function LessonEditorPage() {
     queryFn: () => api.getAllowedLinkDomains(),
   });
 
+  const lessonCourseId = detailQ.data?.lesson.course_id ?? '';
+  const lessonTermId = detailQ.data?.lesson.term_id ?? '';
+  const unitsQ = useQuery({
+    queryKey: keys.content.units(lessonCourseId || 'none', lessonTermId || 'none'),
+    queryFn: () => api.getUnits(lessonCourseId, lessonTermId),
+    enabled: Boolean(lessonCourseId && lessonTermId),
+  });
+
   const [title, setTitle] = React.useState('');
   const [summary, setSummary] = React.useState('');
+  const [unitId, setUnitId] = React.useState('');
   const [metaDirty, setMetaDirty] = React.useState(false);
 
   const [editingItem, setEditingItem] = React.useState<LessonItem | null>(null);
@@ -95,6 +104,7 @@ export function LessonEditorPage() {
     if (detailQ.data) {
       setTitle(detailQ.data.lesson.title);
       setSummary(detailQ.data.lesson.summary ?? '');
+      setUnitId(detailQ.data.lesson.unit_id ?? '');
       setMetaDirty(false);
     }
   }, [detailQ.data]);
@@ -120,7 +130,8 @@ export function LessonEditorPage() {
   };
 
   const saveMetaMut = useMutation({
-    mutationFn: () => api.updateLessonMeta(id, { title, summary: summary || null }),
+    mutationFn: () =>
+      api.updateLessonMeta(id, { title, summary: summary || null, unit_id: unitId || null }),
     onSuccess: () => {
       setMetaDirty(false);
       invalidate();
@@ -427,6 +438,28 @@ export function LessonEditorPage() {
               }}
               className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
             />
+          </div>
+
+          <div>
+            <label htmlFor="edit-lesson-unit" className="mb-1 block text-xs font-medium text-slate-700">
+              {ar.content.unitLabel} ({ar.app.optional})
+            </label>
+            <select
+              id="edit-lesson-unit"
+              value={unitId}
+              onChange={(e) => {
+                setUnitId(e.target.value);
+                setMetaDirty(true);
+              }}
+              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+            >
+              <option value="">{ar.content.noUnitOption}</option>
+              {(unitsQ.data ?? []).map((u) => (
+                <option key={u.id} value={u.id}>
+                  {u.sort_order}. {u.title}
+                </option>
+              ))}
+            </select>
           </div>
 
           <div>

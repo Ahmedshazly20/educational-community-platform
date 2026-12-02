@@ -24,6 +24,7 @@ import type {
   DashboardSummary,
   DeviceSession,
   EssayAnswerAdminRow,
+  EssayGradingRow,
   Exam,
   ExamAttempt,
   ExamQuestion,
@@ -35,6 +36,7 @@ import type {
   GradeImportRow,
   GradingBatch,
   GradingExportRow,
+  GradingProgress,
   Lesson,
   LessonItem,
   LessonItemType,
@@ -62,6 +64,7 @@ import type {
   Term,
   Track,
   TrackCourse,
+  Unit,
   YearEndReport,
 } from '../types';
 import { AppError, normalizeError } from '../../lib/errors';
@@ -78,7 +81,8 @@ const COURSE_COLS = 'id, name_ar, icon_key, sort_order, is_active';
 const TRACK_COURSE_COLS = 'track_id, course_id, sort_order';
 const TERM_COLS = 'id, name_ar, sort_order, access_ends_at';
 const DOMAIN_COLS = 'domain, kind, created_at';
-const LESSON_COLS = 'id, course_id, term_id, title, summary, sort_order, status, published_at, created_by, created_at, updated_at';
+const UNIT_COLS = 'id, course_id, term_id, title, sort_order, created_by, created_at, updated_at';
+const LESSON_COLS = 'id, course_id, term_id, unit_id, title, summary, sort_order, status, published_at, created_by, created_at, updated_at';
 const LESSON_ITEM_COLS =
   'id, lesson_id, item_type, title, sort_order, body_json, body_html, url, link_kind, android_only, created_at, updated_at';
 const PLAN_COLS = 'id, track_id, term_id, price_egp, is_active, created_at, updated_at';
@@ -191,11 +195,25 @@ function mapTerm(r: Record<string, unknown>): Term {
   };
 }
 
+function mapUnit(r: Record<string, unknown>): Unit {
+  return {
+    id: String(r.id),
+    course_id: String(r.course_id),
+    term_id: String(r.term_id),
+    title: String(r.title ?? ''),
+    sort_order: Number(r.sort_order ?? 0),
+    created_by: r.created_by != null ? String(r.created_by) : null,
+    created_at: String(r.created_at ?? ''),
+    updated_at: String(r.updated_at ?? ''),
+  };
+}
+
 function mapLesson(r: Record<string, unknown>): Lesson {
   return {
     id: String(r.id),
     course_id: String(r.course_id),
     term_id: String(r.term_id),
+    unit_id: r.unit_id != null ? String(r.unit_id) : null,
     title: String(r.title ?? ''),
     summary: (r.summary as string | null) ?? null,
     sort_order: Number(r.sort_order ?? 0),
@@ -1307,6 +1325,81 @@ export class SupabaseAdminApi implements AdminApi {
     if (error) throw normalizeError(error);
   }
 
+  // ---- Units ----
+  async getUnits(courseId: string, termId: string): Promise<Unit[]> {
+    const { data, error } = await this.sb
+      .from('units')
+      .select(UNIT_COLS)
+      .eq('course_id', Number(courseId))
+      .eq('term_id', Number(termId))
+      .order('sort_order');
+    if (error) throw normalizeError(error);
+    return ((data ?? []) as Array<Record<string, unknown>>).map(mapUnit);
+  }
+
+  async createUnit(input: { course_id: string; term_id: string; title: string }): Promise<Unit> {
+    const courseId = Number(input.course_id);
+    const termId = Number(input.term_id);
+    const { data: maxRow, error: mErr } = await this.sb
+      .from('units')
+      .select('sort_order')
+      .eq('course_id', courseId)
+      .eq('term_id', termId)
+      .order('sort_order', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    if (mErr) throw normalizeError(mErr);
+    const nextOrder = ((maxRow?.sort_order as number | undefined) ?? 0) + 1;
+    const { data, error } = await this.sb
+      .from('units')
+      .insert({
+        course_id: courseId,
+        term_id: termId,
+        title: input.title.trim(),
+        sort_order: nextOrder,
+      })
+      .select(UNIT_COLS)
+      .single();
+    return mapUnit(unwrap(data as Record<string, unknown> | null, error));
+  }
+
+  async updateUnit(unitId: string, input: { title: string }): Promise<Unit> {
+    const { data, error } = await this.sb
+      .from('units')
+      .update({ title: input.title.trim() })
+      .eq('id', unitId)
+      .select(UNIT_COLS)
+      .single();
+    return mapUnit(unwrap(data as Record<string, unknown> | null, error));
+  }
+
+  async reorderUnits(
+    rows: Array<{ id: string; course_id: string; term_id: string; title: string; sort_order: number }>
+  ): Promise<void> {
+    const { error } = await this.sb.from('units').upsert(
+      rows.map((r) => ({
+        id: r.id,
+        course_id: Number(r.course_id),
+        term_id: Number(r.term_id),
+        title: r.title,
+        sort_order: r.sort_order,
+      })),
+      { onConflict: 'id' }
+    );
+    if (error) throw new AppError('REORDER_FAILED');
+  }
+
+  async deleteUnit(unitId: string): Promise<void> {
+    const { error } = await this.sb.from('units').delete().eq('id', unitId);
+    if (error) {
+      const normalized = normalizeError(error);
+      if (normalized.code === 'FK_BLOCKED') {
+        throw new AppError('UNIT_HAS_LESSONS', undefined, normalized.details);
+      }
+      throw normalized;
+    }
+  }
+
   async getLessons(filter: LessonsFilter): Promise<PaginatedResult<LessonWithContext>> {
     const [from, to] = getRange(filter.page ?? 1, filter.pageSize ?? 50);
     const [tcs, tracks, stages, courses, terms] = await Promise.all([
@@ -1369,6 +1462,20 @@ export class SupabaseAdminApi implements AdminApi {
 
     const courseMap = new Map(courses.map((c) => [c.id, c.name_ar]));
     const termMap = new Map(terms.map((t) => [t.id, t.name_ar]));
+    const unitIds = Array.from(
+      new Set(rows.map((r) => (r.unit_id != null ? String(r.unit_id) : '')).filter(Boolean))
+    );
+    const unitTitleMap = new Map<string, string>();
+    if (unitIds.length > 0) {
+      const { data: unitRows, error: uErr } = await this.sb
+        .from('units')
+        .select('id, title')
+        .in('id', unitIds);
+      if (uErr) throw normalizeError(uErr);
+      for (const u of (unitRows ?? []) as Array<{ id: string; title: string }>) {
+        unitTitleMap.set(String(u.id), u.title);
+      }
+    }
 
     const items = rows.map((row) => {
       const les = mapLesson(row);
@@ -1387,6 +1494,7 @@ export class SupabaseAdminApi implements AdminApi {
         ...les,
         course_name: courseMap.get(les.course_id) ?? '—',
         term_name: termMap.get(les.term_id) ?? '—',
+        unit_title: les.unit_id ? (unitTitleMap.get(les.unit_id) ?? null) : null,
         tracks: linkedTracks,
         items_count: rawItems.length,
         item_types: Array.from(new Set(rawItems.map((i) => i.item_type))),
@@ -1444,6 +1552,7 @@ export class SupabaseAdminApi implements AdminApi {
   async createLesson(input: {
     course_id: string;
     term_id: string;
+    unit_id?: string | null;
     title: string;
     summary: string | null;
   }): Promise<Lesson> {
@@ -1464,6 +1573,7 @@ export class SupabaseAdminApi implements AdminApi {
       .insert({
         course_id: courseId,
         term_id: termId,
+        unit_id: input.unit_id || null,
         title: input.title,
         summary: input.summary,
         sort_order: nextOrder,
@@ -1476,11 +1586,25 @@ export class SupabaseAdminApi implements AdminApi {
 
   async updateLessonMeta(
     lessonId: string,
-    input: { title: string; summary: string | null }
+    input: { title: string; summary: string | null; unit_id?: string | null }
   ): Promise<Lesson> {
+    const payload =
+      input.unit_id !== undefined
+        ? { title: input.title, summary: input.summary, unit_id: input.unit_id || null }
+        : { title: input.title, summary: input.summary };
     const { data, error } = await this.sb
       .from('lessons')
-      .update({ title: input.title, summary: input.summary })
+      .update(payload)
+      .eq('id', lessonId)
+      .select(LESSON_COLS)
+      .single();
+    return mapLesson(unwrap(data as Record<string, unknown> | null, error));
+  }
+
+  async moveLessonToUnit(lessonId: string, unitId: string | null): Promise<Lesson> {
+    const { data, error } = await this.sb
+      .from('lessons')
+      .update({ unit_id: unitId || null })
       .eq('id', lessonId)
       .select(LESSON_COLS)
       .single();
@@ -2685,6 +2809,46 @@ export class SupabaseAdminApi implements AdminApi {
     });
   }
 
+  async listEssaysForGrading(examId: string, onlyUngraded = false): Promise<EssayGradingRow[]> {
+    const { data, error } = await this.sb.rpc('list_essays_for_grading', {
+      p_exam_id: examId,
+      p_only_ungraded: onlyUngraded,
+    });
+    if (error) throw normalizeError(error);
+    return ((data ?? []) as Array<Record<string, unknown>>).map((r) => ({
+      answer_id: String(r.answer_id),
+      answer_code: String(r.answer_code ?? ''),
+      question_position: Number(r.question_position ?? 0),
+      question_text: String(r.question_text ?? ''),
+      answer_text: String(r.answer_text ?? ''),
+      max_points: Number(r.max_points ?? 0),
+      score: r.score != null ? Number(r.score) : null,
+    }));
+  }
+
+  async gradeEssay(answerId: string, score: number): Promise<void> {
+    const { error } = await this.sb.rpc('grade_essay', {
+      p_answer_id: answerId,
+      p_score: score,
+    });
+    if (error) throw normalizeError(error);
+  }
+
+  async getGradingProgress(examId: string): Promise<GradingProgress> {
+    const { data, error } = await this.sb.rpc('grading_progress', {
+      p_exam_id: examId,
+    });
+    if (error) throw normalizeError(error);
+    const row = Array.isArray(data)
+      ? ((data[0] as Record<string, unknown> | undefined) ?? {})
+      : ((data as Record<string, unknown> | null) ?? {});
+    return {
+      total_essays: Number(row.total_essays ?? 0),
+      graded: Number(row.graded ?? 0),
+      ungraded: Number(row.ungraded ?? 0),
+    };
+  }
+
   async getGradingBatches(examId: string): Promise<GradingBatch[]> {
     const { data, error } = await this.sb
       .from('grading_batches')
@@ -2713,6 +2877,10 @@ export class SupabaseAdminApi implements AdminApi {
       max_points: Number(r.max_points ?? 0),
       score: r.current_score != null ? Number(r.current_score) : null,
     }));
+
+    if (rows.length === 0) {
+      throw new AppError('EXPORT_NO_ESSAYS');
+    }
 
     const batchId = rawRows[0]?.batch_id != null ? String(rawRows[0].batch_id) : '';
     let batch: GradingBatch;

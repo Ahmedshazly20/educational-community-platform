@@ -92,10 +92,22 @@ export interface AllowedLinkDomain {
   is_active: boolean;
 }
 
+export interface Unit {
+  id: string;
+  course_id: string;
+  term_id: string;
+  title: string;
+  sort_order: number;
+  created_by: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface Lesson {
   id: string;
   course_id: string;
   term_id: string;
+  unit_id: string | null;
   title: string;
   summary: string | null;
   sort_order: number;
@@ -108,6 +120,7 @@ export interface Lesson {
 export interface LessonWithContext extends Lesson {
   course_name: string;
   term_name: string;
+  unit_title?: string | null;
   tracks: Array<{ track_id: string; track_name: string; stage_id: string; stage_name: string }>;
   items_count: number;
   item_types: LessonItemType[];
@@ -363,6 +376,22 @@ export interface ImportErrorDetail {
   row: number;
   code: string;
   message?: string;
+}
+
+export interface EssayGradingRow {
+  answer_id: string;
+  answer_code: string;
+  question_position: number;
+  question_text: string;
+  answer_text: string;
+  max_points: number;
+  score: number | null;
+}
+
+export interface GradingProgress {
+  total_essays: number;
+  graded: number;
+  ungraded: number;
 }
 
 export interface ExamResultRow {

@@ -15,6 +15,7 @@ export function AddLessonModal({
   initialTrackId = '',
   initialCourseId = '',
   initialTermId = '',
+  initialUnitId = '',
 }: {
   open: boolean;
   onClose: () => void;
@@ -22,6 +23,7 @@ export function AddLessonModal({
   initialTrackId?: string;
   initialCourseId?: string;
   initialTermId?: string;
+  initialUnitId?: string;
 }) {
   const navigate = useNavigate();
   const notify = useNotify();
@@ -39,9 +41,16 @@ export function AddLessonModal({
   const [trackId, setTrackId] = React.useState(initialTrackId);
   const [courseId, setCourseId] = React.useState(initialCourseId);
   const [termId, setTermId] = React.useState(initialTermId);
+  const [unitId, setUnitId] = React.useState(initialUnitId);
   const [title, setTitle] = React.useState('');
   const [summary, setSummary] = React.useState('');
   const [validationErr, setValidationErr] = React.useState<string | null>(null);
+
+  const unitsQ = useQuery({
+    queryKey: keys.content.units(courseId || 'none', termId || 'none'),
+    queryFn: () => api.getUnits(courseId, termId),
+    enabled: open && Boolean(courseId) && Boolean(termId),
+  });
 
   React.useEffect(() => {
     if (open) {
@@ -49,17 +58,25 @@ export function AddLessonModal({
       setTrackId(initialTrackId);
       setCourseId(initialCourseId);
       setTermId(initialTermId || (termsQ.data?.[0]?.id ?? ''));
+      setUnitId(initialUnitId);
       setTitle('');
       setSummary('');
       setValidationErr(null);
     }
-  }, [initialCourseId, initialStageId, initialTermId, initialTrackId, open, termsQ.data]);
+  }, [initialCourseId, initialStageId, initialTermId, initialTrackId, initialUnitId, open, termsQ.data]);
+
+  React.useEffect(() => {
+    if (unitId && unitsQ.data && !unitsQ.data.some((u) => u.id === unitId)) {
+      setUnitId('');
+    }
+  }, [unitId, unitsQ.data]);
 
   const stages = stagesQ.data ?? [];
   const tracks = tracksQ.data ?? [];
   const courses = coursesQ.data ?? [];
   const trackCourses = trackCoursesQ.data ?? [];
   const terms = termsQ.data ?? [];
+  const units = unitsQ.data ?? [];
 
   const filteredTracks = tracks.filter((t) => t.stage_id === stageId);
   const filteredCourses = courses.filter((c) =>
@@ -80,6 +97,7 @@ export function AddLessonModal({
       api.createLesson({
         course_id: courseId,
         term_id: termId,
+        unit_id: unitId || null,
         title,
         summary: summary || null,
       }),
@@ -126,6 +144,7 @@ export function AddLessonModal({
                 setStageId(e.target.value);
                 setTrackId('');
                 setCourseId('');
+                setUnitId('');
               }}
               className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
             >
@@ -150,6 +169,7 @@ export function AddLessonModal({
               onChange={(e) => {
                 setTrackId(e.target.value);
                 setCourseId('');
+                setUnitId('');
               }}
               className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm disabled:bg-slate-100"
             >
@@ -171,7 +191,10 @@ export function AddLessonModal({
               required
               disabled={!trackId}
               value={courseId}
-              onChange={(e) => setCourseId(e.target.value)}
+              onChange={(e) => {
+                setCourseId(e.target.value);
+                setUnitId('');
+              }}
               className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm disabled:bg-slate-100"
             >
               <option value="">اختر المادة...</option>
@@ -191,7 +214,10 @@ export function AddLessonModal({
               id="add-lesson-term"
               required
               value={termId}
-              onChange={(e) => setTermId(e.target.value)}
+              onChange={(e) => {
+                setTermId(e.target.value);
+                setUnitId('');
+              }}
               className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
             >
               <option value="">اختر الترم...</option>
@@ -202,6 +228,26 @@ export function AddLessonModal({
               ))}
             </select>
           </div>
+        </div>
+
+        <div>
+          <label htmlFor="add-lesson-unit" className="mb-1 block text-xs font-medium text-slate-700">
+            {ar.content.unitLabel} ({ar.app.optional})
+          </label>
+          <select
+            id="add-lesson-unit"
+            disabled={!courseId || !termId}
+            value={unitId}
+            onChange={(e) => setUnitId(e.target.value)}
+            className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm disabled:bg-slate-100"
+          >
+            <option value="">{ar.content.noUnitOption}</option>
+            {units.map((u) => (
+              <option key={u.id} value={u.id}>
+                {u.sort_order}. {u.title}
+              </option>
+            ))}
+          </select>
         </div>
 
         {courseId && <AudienceBanner tracks={courseAudienceTracks} />}

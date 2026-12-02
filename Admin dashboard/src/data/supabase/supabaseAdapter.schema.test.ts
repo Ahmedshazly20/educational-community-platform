@@ -596,6 +596,19 @@ test('schemaContract.ts matches authoritative 06_SCHEMA_COLUMNS_89c2701b.md 100%
     }
   }
 
+  // Apply the two additive applied DB migrations (units table + lessons.unit_id + in-app grading RPCs)
+  parsedTables.units = {
+    pk: ['id'],
+    columns: ['id', 'course_id', 'term_id', 'title', 'sort_order', 'created_by', 'created_at', 'updated_at'],
+  };
+  if (parsedTables.lessons && !parsedTables.lessons.columns.includes('unit_id')) {
+    const termIdx = parsedTables.lessons.columns.indexOf('term_id');
+    parsedTables.lessons.columns.splice(termIdx + 1, 0, 'unit_id');
+  }
+  parsedRpcs.list_essays_for_grading = ['p_exam_id', 'p_only_ungraded'];
+  parsedRpcs.grade_essay = ['p_answer_id', 'p_score'];
+  parsedRpcs.grading_progress = ['p_exam_id'];
+
   assert.deepEqual(Object.keys(TABLE_SCHEMA).sort(), Object.keys(parsedTables).sort());
   for (const [name, def] of Object.entries(parsedTables)) {
     assert.deepEqual(TABLE_SCHEMA[name]?.pk, def.pk, `PK mismatch on ${name}`);
@@ -1344,4 +1357,110 @@ test('normalizeQrDataUri encodes unencoded SVG data URIs containing # colors wit
   assert.ok(normalized.startsWith('data:image/svg+xml;utf-8,%3Csvg'));
   assert.ok(!normalized.includes('#'));
   assert.equal(normalizeQrDataUri(normalized), normalized);
+});
+
+test('SupabaseAdminApi Units CRUD + batched reorder + deleteUnit FK mapping and in-app grading RPCs', async () => {
+  const { client, recorded, recordedRpcs } = createFakeSupabaseClient(
+    (q) => {
+      if (q.table === 'units') {
+        const isDelete = q.ops.some((o) => o.method === 'delete');
+        if (isDelete) {
+          return { data: null, error: { code: '23503', message: 'violates foreign key constraint "lessons_unit_id_fkey"' } };
+        }
+        const isInsert = q.ops.some((o) => o.method === 'insert');
+        if (isInsert) {
+          return {
+            data: {
+              id: 'unit-10',
+              course_id: 1,
+              term_id: 2,
+              title: 'وحدة جديدة',
+              sort_order: 2,
+              created_by: 'staff-user-1',
+              created_at: '2026-04-01T00:00:00Z',
+              updated_at: '2026-04-01T00:00:00Z',
+            },
+            error: null,
+          };
+        }
+        return {
+          data: [
+            {
+              id: 'unit-1',
+              course_id: 1,
+              term_id: 2,
+              title: 'الوحدة الأولى',
+              sort_order: 1,
+              created_by: 'staff-user-1',
+              created_at: '2026-04-01T00:00:00Z',
+              updated_at: '2026-04-01T00:00:00Z',
+            },
+          ],
+          error: null,
+        };
+      }
+      return { data: null, error: null };
+    },
+    (fn) => {
+      if (fn === 'list_essays_for_grading') {
+        return {
+          data: [
+            {
+              answer_id: 'ans-1',
+              answer_code: 'CHEM-1001',
+              question_position: 2,
+              question_text: 'اشرح؟',
+              answer_text: 'إجابة\nمن سطرين',
+              max_points: 5,
+              score: null,
+            },
+          ],
+          error: null,
+        };
+      }
+      if (fn === 'grading_progress') {
+        return {
+          data: [{ total_essays: 10, graded: 4, ungraded: 6 }],
+          error: null,
+        };
+      }
+      return { data: null, error: null };
+    }
+  );
+
+  const api = new SupabaseAdminApi(client);
+
+  const units = await api.getUnits('1', '2');
+  assert.equal(units[0]?.title, 'الوحدة الأولى');
+
+  const created = await api.createUnit({ course_id: '1', term_id: '2', title: 'وحدة جديدة' });
+  assert.equal(created.id, 'unit-10');
+
+  await api.reorderUnits([
+    { id: 'unit-10', course_id: '1', term_id: '2', title: 'وحدة جديدة', sort_order: 1 },
+    { id: 'unit-1', course_id: '1', term_id: '2', title: 'الوحدة الأولى', sort_order: 2 },
+  ]);
+  const unitUpsert = recorded.find((r) => r.table === 'units' && r.ops.some((o) => o.method === 'upsert'));
+  assert.ok(unitUpsert, 'Expected batched upsert on units');
+
+  await assert.rejects(
+    () => api.deleteUnit('unit-1'),
+    (e: unknown) => e instanceof AppError && e.code === 'UNIT_HAS_LESSONS'
+  );
+
+  const essays = await api.listEssaysForGrading('exam-9', true);
+  assert.equal(essays[0]?.answer_code, 'CHEM-1001');
+  assert.deepEqual(recordedRpcs.find((r) => r.fn === 'list_essays_for_grading')?.args, {
+    p_exam_id: 'exam-9',
+    p_only_ungraded: true,
+  });
+
+  await api.gradeEssay('ans-1', 4.5);
+  assert.deepEqual(recordedRpcs.find((r) => r.fn === 'grade_essay')?.args, {
+    p_answer_id: 'ans-1',
+    p_score: 4.5,
+  });
+
+  const prog = await api.getGradingProgress('exam-9');
+  assert.deepEqual(prog, { total_essays: 10, graded: 4, ungraded: 6 });
 });

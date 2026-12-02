@@ -46,3 +46,23 @@ test('detects AMBIGUOUS_AUDIENCE when two sessions have equal specificity for ov
 
   assert.equal(summary.hasAmbiguity, true);
 });
+
+test('Part D: student in another administration does not match an administration-restricted session', () => {
+  const adminOnlyAudiences: SessionAudience[] = [
+    { id: 'a-dokki', session_id: 's2', governorate_id: 'giza', administration_id: 'dokki', track_id: null },
+  ];
+
+  const matchDokki = matchSessionForProfile(sessions, adminOnlyAudiences, {
+    governorate_id: 'giza',
+    administration_id: 'dokki',
+    track_id: 'sci',
+  });
+  assert.equal(matchDokki.matchedSession?.id, 's2');
+
+  const matchOtherAdmin = matchSessionForProfile(sessions, adminOnlyAudiences, {
+    governorate_id: 'giza',
+    administration_id: 'omraniya',
+    track_id: 'sci',
+  });
+  assert.equal(matchOtherAdmin.matchedSession, null);
+});

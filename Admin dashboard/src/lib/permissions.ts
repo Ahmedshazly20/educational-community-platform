@@ -22,6 +22,7 @@ export type Permission =
   | 'payments:review'
   | 'announcements:manage'
   | 'grading:export_import'
+  | 'grading:in_app'
   | 'grading:read_batches'
   | 'grading:read_essay_grades'
   | 'grading:approve'
@@ -56,6 +57,7 @@ const ROLE_PERMISSIONS: Record<StaffRole, ReadonlyArray<Permission>> = {
     'payments:review',
     'announcements:manage',
     'grading:export_import',
+    'grading:in_app',
     'grading:read_batches',
     'grading:read_essay_grades',
     'grading:approve',
@@ -90,6 +92,7 @@ const ROLE_PERMISSIONS: Record<StaffRole, ReadonlyArray<Permission>> = {
     'dashboard:view',
     'reference:read',
     'grading:export_import',
+    'grading:in_app',
     'grading:read_batches',
   ],
   payments_reviewer: [
@@ -179,7 +182,7 @@ export const NAV_ITEMS: ReadonlyArray<NavItemConfig> = [
   {
     id: 'grading',
     path: '/grading',
-    requiredPermissions: ['grading:export_import', 'grading:read_batches', 'grading:approve'],
+    requiredPermissions: ['grading:in_app', 'grading:export_import', 'grading:read_batches', 'grading:approve'],
   },
   { id: 'results', path: '/results', requiredPermissions: ['results:read'] },
   { id: 'announcements', path: '/announcements', requiredPermissions: ['announcements:manage'] },

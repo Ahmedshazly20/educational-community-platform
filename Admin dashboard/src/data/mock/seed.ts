@@ -25,6 +25,7 @@ import type {
   Term,
   Track,
   TrackCourse,
+  Unit,
   YearEndReport,
 } from '../types';
 
@@ -85,6 +86,7 @@ export interface MockDatabase {
   trackCourses: TrackCourse[];
   terms: Term[];
   allowedDomains: AllowedLinkDomain[];
+  units: Unit[];
   lessons: Lesson[];
   lessonItems: LessonItem[];
   plans: Plan[];
@@ -455,11 +457,35 @@ export function createInitialMockDatabase(): MockDatabase {
     },
   ];
 
+  const units: Unit[] = [
+    {
+      id: 'unit-1',
+      course_id: 'course-phys',
+      term_id: 'term-1',
+      title: 'الوحدة الأولى: التيار الكهربي وقانون أوم',
+      sort_order: 1,
+      created_by: 'staff-content',
+      created_at: addDaysIso(-14),
+      updated_at: addDaysIso(-14),
+    },
+    {
+      id: 'unit-2',
+      course_id: 'course-phys',
+      term_id: 'term-1',
+      title: 'الوحدة الثانية: التأثير المغناطيسي للتيار الكهربي',
+      sort_order: 2,
+      created_by: 'staff-content',
+      created_at: addDaysIso(-13),
+      updated_at: addDaysIso(-13),
+    },
+  ];
+
   const lessons: Lesson[] = [
     {
       id: 'lesson-1',
       course_id: 'course-phys',
       term_id: 'term-1',
+      unit_id: 'unit-1',
       title: 'التيار الكهربي وقانون أوم',
       summary: 'مقدمة شاملة لشدة التيار وفرق الجهد والمقاومة الكهربية.',
       sort_order: 1,
@@ -472,6 +498,7 @@ export function createInitialMockDatabase(): MockDatabase {
       id: 'lesson-2',
       course_id: 'course-phys',
       term_id: 'term-1',
+      unit_id: null,
       title: 'توصيل المقاومات على التوالي والتوازي',
       summary: 'حساب المقاومة المكافئة وتوزيع التيار والجهد.',
       sort_order: 2,
@@ -484,6 +511,7 @@ export function createInitialMockDatabase(): MockDatabase {
       id: 'lesson-3',
       course_id: 'course-ar',
       term_id: 'term-1',
+      unit_id: null,
       title: 'أسلوب الاستثناء وإعراب المستثنى',
       summary: 'شرح حالات المستثنى بإلا وغير وسوى وعدا وخلا وحاشا.',
       sort_order: 1,
@@ -733,7 +761,7 @@ export function createInitialMockDatabase(): MockDatabase {
       exam_id: 'exam-2',
       question_id: 'eq-4',
       answer_code: 'CHEM-1001',
-      answer_text: 'يستخدم خامس أكسيد الفاناديوم كعامل حفاز في صناعة حمض الكبريتيك وفي صناعة المغناطيسات فائقة التوصيل.',
+      answer_text: 'يستخدم خامس أكسيد الفاناديوم كعامل حفاز في صناعة حمض الكبريتيك.\nكما يستخدم في صناعة المغناطيسات فائقة التوصيل.',
       score: null,
       adjust_reason: null,
     },
@@ -795,6 +823,7 @@ export function createInitialMockDatabase(): MockDatabase {
     trackCourses,
     terms,
     allowedDomains,
+    units,
     lessons,
     lessonItems,
     plans,
